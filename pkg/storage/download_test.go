@@ -260,6 +260,32 @@ func TestLocalStorageDeleteRefusesUnsafeRoot(t *testing.T) {
 	}
 }
 
+// TestLocalStorageMigrateFileRejectsEscapingPath 钉住主备迁移不能把任意文件
+// 搬进/搬出存储目录：sources 来自 DB，绝对路径必须在主存储根内，相对路径
+// 不得含 ".."。
+func TestLocalStorageMigrateFileRejectsEscapingPath(t *testing.T) {
+	dir := t.TempDir()
+	backup := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.mp4")
+	if err := os.WriteFile(secret, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": dir, "backuppath": backup})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	if err := st.migrateFile(&RecordFile{FilePath: secret}); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("migrateFile(abs outside) err = %v, want ErrInvalidObjectPath", err)
+	}
+	if _, statErr := os.Stat(secret); statErr != nil {
+		t.Fatalf("file outside storage dir must survive, stat err = %v", statErr)
+	}
+	if err := st.migrateFile(&RecordFile{FilePath: "../escape.mp4"}); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("migrateFile(relative escape) err = %v, want ErrInvalidObjectPath", err)
+	}
+}
+
 // TestLocalStorageDownloadToNotFound 源对象不存在时必须映射为 ErrFileNotFound，
 // 且不得留下空的目标文件。
 func TestLocalStorageDownloadToNotFound(t *testing.T) {

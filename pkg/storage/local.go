@@ -126,6 +126,12 @@ func NewLocalStorage(configAny any) (*LocalStorage, error) {
 		return nil, err
 	}
 
+	// 空 path 会让存储根退化成进程 cwd（filepath.Abs("") == cwd），删除与
+	// 迁移的范围随之扩大到整个工作目录。宁可启动失败，也不静默 fail-open。
+	if strings.TrimSpace(config.Path) == "" {
+		return nil, fmt.Errorf("local storage path is required")
+	}
+
 	// 验证并创建主存储路径
 	absPath, err := filepath.Abs(config.Path)
 	if err != nil {
@@ -134,9 +140,6 @@ func NewLocalStorage(configAny any) (*LocalStorage, error) {
 	if err := os.MkdirAll(absPath, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create path: %w", err)
 	}
-	// 回写绝对路径：各方法都用它拼对象路径，留相对路径会让行为随进程 cwd
-	// 漂移；空 path 也会因此变成 cwd，而不是让 os.OpenRoot("") 失败。
-	config.Path = absPath
 
 	// 如果配置了备用路径，验证并创建
 	if config.BackupPath != "" {
@@ -147,7 +150,6 @@ func NewLocalStorage(configAny any) (*LocalStorage, error) {
 		if err := os.MkdirAll(backupAbsPath, 0755); err != nil {
 			return nil, fmt.Errorf("failed to create backup path: %w", err)
 		}
-		config.BackupPath = backupAbsPath
 	}
 
 	return &LocalStorage{
@@ -336,8 +338,12 @@ var _ Downloader = (*LocalStorage)(nil)
 // 工作目录。registry 在未配置 storage.local 时会默认注入 "."，这样得到的根
 // 就是 cwd；把 cwd 当作可删除范围，等于允许删除 cwd 下的任何文件（db/、logs/
 // 都在里面），「限定在存储根内」的保护就失效了。
-func isUnsafeStorageRoot(absRoot string) bool {
-	clean := filepath.Clean(absRoot)
+func isUnsafeStorageRoot(root string) bool {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return true
+	}
+	clean := filepath.Clean(abs)
 	if clean == filepath.Dir(clean) { // "/" 或 Windows 盘符根
 		return true
 	}
@@ -400,6 +406,26 @@ func (s *LocalStorage) DeleteFromStorageLevel(ctx context.Context, path string, 
 	return root.Remove(relPath)
 }
 
+// relativeWithin 返回 absPath 相对 base 的路径；absPath 不在 base 内时返回
+// ErrInvalidObjectPath。绝对路径来自 DB，凡是把它当文件系统路径用的入口
+// （删除、主备迁移）都必须先过这一关，否则 DB 一旦被污染就是任意文件操作。
+// 用 filepath.Rel 而不是字符串前缀：/x/rec 与 /x/rec2 共享前缀但不同根。
+func relativeWithin(base, absPath string) (string, error) {
+	absBase, err := filepath.Abs(base)
+	if err != nil || isUnsafeStorageRoot(absBase) {
+		return "", ErrInvalidObjectPath
+	}
+	rel, err := filepath.Rel(absBase, absPath)
+	if err != nil || rel == ".." || hasDotDotPrefix(rel) || filepath.IsAbs(rel) {
+		return "", ErrInvalidObjectPath
+	}
+	rel = filepath.ToSlash(rel)
+	if _, err := objectRelPath(rel); err != nil {
+		return "", ErrInvalidObjectPath
+	}
+	return rel, nil
+}
+
 // RemoveWithin 删除绝对路径 p，但仅当其落在本存储的主/备目录内。
 // 历史数据可能把绝对路径写入 record_streams.file_path，删除仍须限制在
 // 存储目录内——否则 DB 一旦被污染，这个入口就是任意文件删除。
@@ -410,15 +436,11 @@ func (s *LocalStorage) RemoveWithin(p string) error {
 			continue
 		}
 		absBase, err := filepath.Abs(base)
-		if err != nil || isUnsafeStorageRoot(absBase) {
+		if err != nil {
 			continue
 		}
-		rel, err := filepath.Rel(absBase, p)
-		if err != nil || rel == ".." || hasDotDotPrefix(rel) || filepath.IsAbs(rel) {
-			continue
-		}
-		rel = filepath.ToSlash(rel)
-		if _, err := objectRelPath(rel); err != nil {
+		rel, err := relativeWithin(absBase, p)
+		if err != nil {
 			continue
 		}
 		root, err := os.OpenRoot(absBase)
@@ -691,23 +713,28 @@ func (s *LocalStorage) migrateFile(record *RecordFile) error {
 	s.logInfo("migrateFile - migrating file",
 		"filePath", record.FilePath, "id", record.ID, "storageLevel", record.StorageLevel, "toLevel", 2)
 
-	// 构建源文件和目标文件的绝对路径
-	var srcPath, destPath string
+	// 构建源文件和目标文件的绝对路径。路径来自 DB，必须先经校验：
+	// 绝对路径只允许落在主存储根内，相对路径不允许含 ".."。
+	var relPath string
 	if filepath.IsAbs(record.FilePath) {
-		// 已经是绝对路径（不应该出现这种情况，但做兼容处理）
 		s.logWarn("migrateFile - file_path is absolute, this should not happen")
-		srcPath = record.FilePath
-		// 尝试提取相对路径部分用于目标路径
-		relPath, err := filepath.Rel(s.config.Path, record.FilePath)
+		rel, err := relativeWithin(s.config.Path, record.FilePath)
 		if err != nil {
-			return fmt.Errorf("cannot extract relative path: %w", err)
+			return fmt.Errorf("refuse to migrate file outside storage dir: %w", err)
 		}
-		destPath = filepath.Join(s.config.BackupPath, relPath)
+		relPath = rel
 	} else {
-		// 相对路径（正常情况）
-		srcPath = filepath.Join(s.config.Path, record.FilePath)
-		destPath = filepath.Join(s.config.BackupPath, record.FilePath)
+		rel, err := objectRelPath(record.FilePath)
+		if err != nil {
+			return fmt.Errorf("refuse to migrate invalid file path: %w", err)
+		}
+		relPath = rel
 	}
+	if s.config.BackupPath == "" {
+		return fmt.Errorf("backup path is not configured")
+	}
+	srcPath := filepath.Join(s.config.Path, relPath)
+	destPath := filepath.Join(s.config.BackupPath, relPath)
 	destDir := filepath.Dir(destPath)
 
 	s.logInfo("migrateFile - paths", "source", srcPath, "destination", destPath)
@@ -803,29 +830,16 @@ func (s *LocalStorage) deleteOldestFiles(path string) error {
 	s.logInfo("deleteOldestFiles - deleting file",
 		"filePath", record.FilePath, "id", record.ID, "storageLevel", record.StorageLevel)
 
-	// 构建绝对路径
-	var absolutePath string
+	// 删除文件：路径来自 DB，必须经与 Delete 相同的校验，否则清理循环会
+	// 变成任意文件删除（绝对路径）、或删到存储根之外（相对路径含 ".."）。
+	var fileDeleteErr error
 	if filepath.IsAbs(record.FilePath) {
-		// 已经是绝对路径，直接使用
-		absolutePath = record.FilePath
-		s.logInfo("deleteOldestFiles - file_path is absolute, using directly")
+		s.logInfo("deleteOldestFiles - file_path is absolute, validating containment")
+		fileDeleteErr = s.RemoveWithin(record.FilePath)
 	} else {
-		// 相对路径，根据 storageLevel 拼接
-		if storageLevel == 1 {
-			// 主存储
-			absolutePath = filepath.Join(s.config.Path, record.FilePath)
-		} else {
-			// 备用存储
-			absolutePath = filepath.Join(s.config.BackupPath, record.FilePath)
-		}
-		s.logInfo("deleteOldestFiles - file_path is relative, joined with storage path")
+		fileDeleteErr = s.DeleteFromStorageLevel(context.Background(), record.FilePath, storageLevel)
 	}
-
-	s.logInfo("deleteOldestFiles - absolute path", "absolutePath", absolutePath)
-
-	// 删除文件
-	fileDeleteErr := os.Remove(absolutePath)
-	if fileDeleteErr != nil && !os.IsNotExist(err) {
+	if fileDeleteErr != nil && !os.IsNotExist(fileDeleteErr) {
 		// 文件删除失败，记录错误日志
 		s.logWarn("deleteOldestFiles - remove file failed, will soft delete record anyway", "err", fileDeleteErr)
 	}
