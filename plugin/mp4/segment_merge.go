@@ -2,8 +2,10 @@ package plugin_mp4
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -82,9 +84,19 @@ const (
 	objectMergeDiskFactor = 2.2
 )
 
-// alreadyMergedRatio：首段大小达到全部段总大小的这一比例时，判定首段已含合并
-// 产物（上一次「上传成功但 DB 未提交」）。只跳过拼接与上传，DB/删段照常收敛。
-const alreadyMergedRatio = 0.95
+// mergeMarkerSuffix 是合并标记文件的后缀，与首段同存储、同 StorageLevel。
+// 标记在替换首段前写入（记录 original_size），DB 事务成功且余段删除后才删除。
+// 它让「上传/rename 成功但 DB 事务失败或进程崩溃」的残留可在下一次合并时收敛：
+// 首段当前大小 != 标记里的 original_size 即说明首段已被替换，只需补 DB 与删段。
+const mergeMarkerSuffix = ".merge.json"
+
+// segmentMergeMarker 是合并标记的内容。OriginalSize 是替换前首段的字节数，
+// ExpectedDuration 是各段时长之和（秒），收敛时直接写回 DB 的 duration。
+type segmentMergeMarker struct {
+	OriginalSize     int64   `json:"original_size"`
+	SegmentIDs       []uint  `json:"segment_ids"`
+	ExpectedDuration float64 `json:"expected_duration"`
+}
 
 // mergeSettings 是执行合并所需的配置快照。plugin 为空（测试）时全为零值：
 // FFmpegPath 空 → 用 PATH 里的 ffmpeg；TempDir 空 → 系统临时目录；Timeout 0 → 不超时。
@@ -199,29 +211,221 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 	if err != nil {
 		return err
 	}
-	var totalSize int64
-	for _, size := range sizes {
-		totalSize += size
-	}
+	totalSize := sumSizes(sizes)
 
-	// 已合并识别（C2）：上一次上传/rename 成功但 DB 事务失败时，首段路径已是
-	// 合并产物，而其余段记录与对象仍在。再拼一次会得到重复内容（8s→12s→…）。
-	// 此时只补做 DB 事务与删段，让状态收敛。
-	if totalSize > 0 && sizes[0] > 0 && float64(sizes[0]) >= float64(totalSize)*alreadyMergedRatio {
-		probePath := ""
-		if useLocal {
-			probePath = inputs[0]
-		}
-		t.Warn("segment merge: first segment already appears merged, completing DB state only",
-			"streamPath", t.streamPath, "segments", len(segs),
-			"firstSize", sizes[0], "totalSize", totalSize)
-		return t.applyMergeResult(ctx, cfg, segs, storages, t.mergedDuration(ctx, cfg, probePath, segs))
-	}
-
+	// 分支准备（临时目录/磁盘检查）在读写标记之前完成，保持「空间不足不动任何东西」。
+	var tempDir, localTarget string
+	keepTemp := false
 	if useLocal {
-		return t.mergeLocal(ctx, cfg, segs, storages, inputs, sizes)
+		localTarget = inputs[0]
+		if err := t.checkMergeDiskSpace(filepath.Dir(localTarget), totalSize, localMergeDiskFactor); err != nil {
+			return err
+		}
+	} else {
+		tempDir, err = os.MkdirTemp(cfg.TempDir, "m7s-merge-*")
+		if err != nil {
+			return fmt.Errorf("segment merge: 创建临时目录失败: %w", err)
+		}
+		// FinalizeFromTemp 成功后 merged 归存储后端所有：上传失败时后端可能有意保留
+		// 它供补传，此时跳过 RemoveAll（宁可见地泄漏磁盘，也不删掉后端保留的副本）。
+		defer func() {
+			if keepTemp {
+				t.Warn("segment merge: keeping temp dir after upload failure",
+					"dir", tempDir)
+				return
+			}
+			// 只删除本任务创建的目录，绝不触碰 s3 的 s3writer_*.tmp 等既有残留。
+			if rmErr := os.RemoveAll(tempDir); rmErr != nil {
+				t.Warn("segment merge: remove temp dir failed", "dir", tempDir, "error", rmErr)
+			}
+		}()
+		if err := t.checkMergeDiskSpace(tempDir, totalSize, objectMergeDiskFactor); err != nil {
+			return err
+		}
 	}
-	return t.mergeObjectStorage(ctx, cfg, segs, storages, sizes)
+
+	first := segs[0]
+	marker, err := t.readMergeMarker(ctx, storages[0], first)
+	if err != nil {
+		return fmt.Errorf("segment merge: 读取合并标记失败: %w", err)
+	}
+	expected := expectedMergedDuration(segs)
+
+	// firstReplaced 标记本次是否已改动首段。只有「未改动首段」的失败才允许清理
+	// 标记；上传成功后 DB 失败必须保留标记作为下次收敛的依据。
+	firstReplaced := false
+	fail := func(err error) error {
+		if !firstReplaced {
+			_ = t.removeMergeMarker(ctx, storages[0], first, false)
+		}
+		return err
+	}
+
+	if marker != nil {
+		if marker.OriginalSize != sizes[0] {
+			// 首段当前大小与标记里的原始大小不同 → 上一次已替换成功（上传/rename
+			// 完成），只是 DB 事务没提交。跳过 ffmpeg 与上传，只补 DB 与删段。
+			t.Warn("segment merge: detected previous merge marker; repairing DB",
+				"streamPath", t.streamPath, "markerOriginalSize", marker.OriginalSize,
+				"currentSize", sizes[0])
+			duration := time.Duration(marker.ExpectedDuration * float64(time.Second))
+			if duration <= 0 {
+				duration = segmentTimestampSpan(segs)
+			}
+			if err := t.applyMergeResult(ctx, cfg, segs, storages, duration); err != nil {
+				return err
+			}
+			return t.removeMergeMarker(ctx, storages[0], first, false)
+		}
+		// 标记存在但首段大小未变：上次崩在替换之前。删旧标记，按全新流程重做。
+		if err := t.removeMergeMarker(ctx, storages[0], first, true); err != nil {
+			return fmt.Errorf("segment merge: 清理旧合并标记失败: %w", err)
+		}
+	}
+
+	markerData := segmentMergeMarker{
+		OriginalSize:     sizes[0],
+		SegmentIDs:       segmentIDs(segs),
+		ExpectedDuration: expected.Seconds(),
+	}
+	if err := t.writeMergeMarker(ctx, storages[0], first, markerData); err != nil {
+		return fail(fmt.Errorf("segment merge: 写合并标记失败: %w", err))
+	}
+
+	var duration time.Duration
+	if useLocal {
+		duration, err = t.produceLocal(ctx, cfg, segs, inputs, localTarget, totalSize)
+	} else {
+		var finalized bool
+		duration, finalized, err = t.produceObject(ctx, cfg, segs, storages, tempDir, totalSize)
+		if err != nil && finalized {
+			keepTemp = true
+		}
+	}
+	if err != nil {
+		return fail(err)
+	}
+	firstReplaced = true
+
+	if err := t.applyMergeResult(ctx, cfg, segs, storages, duration); err != nil {
+		// 首段已替换、DB 未提交：保留标记，下次合并据此收敛。
+		return err
+	}
+	if err := t.removeMergeMarker(ctx, storages[0], first, false); err != nil {
+		return err
+	}
+	if useLocal {
+		t.removeSegmentSidecars(localTarget)
+	}
+	return nil
+}
+
+func segmentIDs(segs []m7s.RecordStream) []uint {
+	ids := make([]uint, len(segs))
+	for i, seg := range segs {
+		ids[i] = seg.ID
+	}
+	return ids
+}
+
+// readMergeMarker 读取首段的合并标记；标记不存在返回 (nil, nil)。
+// 除「不存在」外的任何读取/解码错误都返回错误——标记损坏时不得盲合并。
+func (t *SegmentMergeTask) readMergeMarker(ctx context.Context, st storage.Storage, seg m7s.RecordStream) (*segmentMergeMarker, error) {
+	path := seg.FilePath + mergeMarkerSuffix
+	var data []byte
+	if local, ok := st.(*storage.LocalStorage); ok {
+		abs, err := local.FullPathWithin(path, seg.StorageLevel)
+		if err != nil {
+			return nil, err
+		}
+		data, err = os.ReadFile(abs)
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		f, err := st.OpenFile(ctx, path)
+		if errors.Is(err, storage.ErrFileNotFound) || os.IsNotExist(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		// S3File 的 OpenFile 是惰性的：对象不存在要到 Read 才返回 ErrFileNotFound。
+		data, err = io.ReadAll(f)
+		closeErr := f.Close()
+		if errors.Is(err, storage.ErrFileNotFound) || os.IsNotExist(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	var marker segmentMergeMarker
+	if err := json.Unmarshal(data, &marker); err != nil {
+		return nil, fmt.Errorf("decode merge marker: %w", err)
+	}
+	return &marker, nil
+}
+
+// writeMergeMarker 把标记写到与首段相同的存储与 StorageLevel。
+func (t *SegmentMergeTask) writeMergeMarker(ctx context.Context, st storage.Storage, seg m7s.RecordStream, marker segmentMergeMarker) error {
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	path := seg.FilePath + mergeMarkerSuffix
+	if local, ok := st.(*storage.LocalStorage); ok {
+		abs, err := local.FullPathWithin(path, seg.StorageLevel)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(abs, data, 0o644)
+	}
+	f, err := st.CreateFile(ctx, path)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		// 部分写入的内容不能经 Close 上传成一个坏标记。
+		return errors.Join(err, discardStorageFile(f))
+	}
+	return f.Close()
+}
+
+// removeMergeMarker 删除标记。strict=false 时失败只 Warn——此时合并结果已生效，
+// 残留标记最坏只会让下一轮多做一次无害的「相等→重做」；strict=true 用于前置
+// 清理旧标记，失败必须中止，避免在未知状态下继续替换首段。
+func (t *SegmentMergeTask) removeMergeMarker(ctx context.Context, st storage.Storage, seg m7s.RecordStream, strict bool) error {
+	path := seg.FilePath + mergeMarkerSuffix
+	var err error
+	if local, ok := st.(*storage.LocalStorage); ok {
+		var abs string
+		abs, err = local.FullPathWithin(path, seg.StorageLevel)
+		if err == nil {
+			if rmErr := os.Remove(abs); rmErr != nil && !os.IsNotExist(rmErr) {
+				err = rmErr
+			}
+		}
+	} else {
+		err = st.Delete(ctx, path)
+		if errors.Is(err, storage.ErrFileNotFound) || os.IsNotExist(err) {
+			err = nil
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	if strict {
+		return err
+	}
+	t.Warn("segment merge: remove merge marker failed", "path", path, "error", err)
+	return nil
 }
 
 // measureSegments 读取每段大小，并为本地产物准备经过存储根校验的绝对路径。
@@ -263,18 +467,13 @@ func (t *SegmentMergeTask) measureSegments(ctx context.Context, segs []m7s.Recor
 	return inputs, sizes, nil
 }
 
-// mergeLocal 在本地存储上执行合并：ffmpeg 直接读原文件（只读），产物写在首段
-// 同目录的隐藏临时文件里，成功后 rename 原子替换首段；失败时目标文件全程未被触碰。
-func (t *SegmentMergeTask) mergeLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, inputs []string, sizes []int64) error {
-	target := inputs[0]
-	totalSize := sumSizes(sizes)
-	if err := t.checkMergeDiskSpace(filepath.Dir(target), totalSize, localMergeDiskFactor); err != nil {
-		return err
-	}
-
+// produceLocal 在本地存储上生成合并产物并原子替换首段：ffmpeg 直接读原文件
+// （只读），产物写在首段同目录的隐藏临时文件里，成功后 rename 替换；失败时
+// 目标文件全程未被触碰。
+func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, inputs []string, target string, totalSize int64) (time.Duration, error) {
 	merged, err := createMergeTempFile(filepath.Dir(target))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// 未成功 rename 前临时产物都归本任务，必须删除；rename 成功后路径已不存在。
 	replaced := false
@@ -287,79 +486,51 @@ func (t *SegmentMergeTask) mergeLocal(ctx context.Context, cfg mergeSettings, se
 	}()
 
 	if err := t.runMerger(ctx, cfg, inputs, merged); err != nil {
-		return err
+		return 0, err
 	}
 	duration, err := t.validatedMergedDuration(ctx, cfg, merged, segs, totalSize)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// CreateTemp 建的文件是 0600；恢复录制文件的常规权限，避免共享目录/外部工具读不到。
 	if err := os.Chmod(merged, 0o644); err != nil {
-		return fmt.Errorf("segment merge: 设置合并产物权限失败: %w", err)
+		return 0, fmt.Errorf("segment merge: 设置合并产物权限失败: %w", err)
 	}
 	if err := os.Rename(merged, target); err != nil {
-		return fmt.Errorf("segment merge: 替换首段文件失败: %w", err)
+		return 0, fmt.Errorf("segment merge: 替换首段文件失败: %w", err)
 	}
 	replaced = true
-	if err := t.applyMergeResult(ctx, cfg, segs, storages, duration); err != nil {
-		return err
-	}
-	t.removeSegmentSidecars(target)
-	return nil
+	return duration, nil
 }
 
-// mergeObjectStorage 在对象存储上执行合并：逐段下载到本次任务独占的临时目录，
-// ffmpeg 拼接后上传覆盖首段，最后删除其余段对象。
-func (t *SegmentMergeTask) mergeObjectStorage(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, sizes []int64) error {
-	tempDir, err := os.MkdirTemp(cfg.TempDir, "m7s-merge-*")
-	if err != nil {
-		return fmt.Errorf("segment merge: 创建临时目录失败: %w", err)
-	}
+// produceObject 在对象存储上生成合并产物并上传覆盖首段：逐段下载到本次任务
+// 独占的临时目录，ffmpeg 拼接后校验并上传。
+//
+// 返回值 finalized 表示 FinalizeFromTemp 是否已成功（merged 所有权是否已移交
+// 存储后端）；调用方据此决定上传失败时是否保留临时目录。
+func (t *SegmentMergeTask) produceObject(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, tempDir string, totalSize int64) (time.Duration, bool, error) {
 	merged := filepath.Join(tempDir, "merged.mp4")
-	// FinalizeFromTemp 成功后 merged 归存储后端所有：上传失败时后端可能有意保留
-	// 它供补传，此时跳过 RemoveAll（宁可见地泄漏磁盘，也不删掉后端保留的副本）。
-	keepTemp := false
-	defer func() {
-		if keepTemp {
-			t.Warn("segment merge: keeping temp dir after upload failure",
-				"dir", tempDir, "merged", merged)
-			return
-		}
-		// 只删除本任务创建的目录，绝不触碰 s3 的 s3writer_*.tmp 等既有残留。
-		if rmErr := os.RemoveAll(tempDir); rmErr != nil {
-			t.Warn("segment merge: remove temp dir failed", "dir", tempDir, "error", rmErr)
-		}
-	}()
-
-	totalSize := sumSizes(sizes)
-	if err := t.checkMergeDiskSpace(tempDir, totalSize, objectMergeDiskFactor); err != nil {
-		return err
-	}
-
 	inputs := make([]string, len(segs))
 	for i, seg := range segs {
 		dst := filepath.Join(tempDir, fmt.Sprintf("seg-%d.mp4", i))
 		if err := storages[i].(storage.Downloader).DownloadTo(ctx, seg.FilePath, dst); err != nil {
-			return fmt.Errorf("segment merge: 下载段 %q 失败: %w", seg.FilePath, err)
+			return 0, false, fmt.Errorf("segment merge: 下载段 %q 失败: %w", seg.FilePath, err)
 		}
 		inputs[i] = dst
 	}
 
 	if err := t.runMerger(ctx, cfg, inputs, merged); err != nil {
-		return err
+		return 0, false, err
 	}
 	duration, err := t.validatedMergedDuration(ctx, cfg, merged, segs, totalSize)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	finalized, err := uploadMergedFile(ctx, storages[0], segs[0].FilePath, merged)
 	if err != nil {
-		if finalized {
-			keepTemp = true
-		}
-		return err
+		return 0, finalized, err
 	}
-	return t.applyMergeResult(ctx, cfg, segs, storages, duration)
+	return duration, finalized, nil
 }
 
 // checkMergeDiskSpace 按段总大小与安全系数检查目标目录可用空间。
@@ -436,20 +607,6 @@ func segmentTimestampSpan(segs []m7s.RecordStream) time.Duration {
 		return 0
 	}
 	return d
-}
-
-// mergedDuration 读取指定本地产物的时长，失败时退化为段首末时间差。
-// probePath 为空（对象存储分支没有本地副本）时直接退化。
-func (t *SegmentMergeTask) mergedDuration(ctx context.Context, cfg mergeSettings, probePath string, segs []m7s.RecordStream) time.Duration {
-	if probePath != "" {
-		if d, err := probeMergeDuration(ctx, cfg.FFmpegPath, probePath); err == nil {
-			return d
-		} else {
-			t.Warn("segment merge: probe merged duration failed, using segment timestamps",
-				"streamPath", t.streamPath, "error", err)
-		}
-	}
-	return segmentTimestampSpan(segs)
 }
 
 // validatedMergedDuration 在替换首段之前校验合并产物，并返回要写入 DB 的时长。
