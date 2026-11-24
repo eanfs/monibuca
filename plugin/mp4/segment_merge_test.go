@@ -90,6 +90,32 @@ func TestCollectMergeSegmentsKeepsFirstSegmentStartedBeforeSince(t *testing.T) {
 	}
 }
 
+// TestCollectMergeSegmentsCreatedAtTolerance 钉住 created_at 的回看容差：
+// 开片即入库，首段 created_at 可能比 since 早几毫秒；容差内保留，容差外排除。
+func TestCollectMergeSegmentsCreatedAtTolerance(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	since := time.Now().Add(-time.Hour)
+	insert := func(fp string, createdAt time.Time) {
+		if err := db.Create(&m7s.RecordStream{
+			StreamPath: "cam/a", FilePath: fp, StorageType: "s3", Type: "mp4",
+			StartTime: since.Add(-time.Minute), EndTime: since.Add(time.Minute),
+			CreatedAt: createdAt,
+		}).Error; err != nil {
+			t.Fatalf("insert %s: %v", fp, err)
+		}
+	}
+	insert("a/inside.mp4", since.Add(-10*time.Second)) // 容差内，保留
+	insert("a/outside.mp4", since.Add(-2*time.Minute)) // 容差外，排除
+
+	segs, err := collectMergeSegments(db, "cam/a", since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segs) != 1 || segs[0].FilePath != "a/inside.mp4" {
+		t.Fatalf("segs = %v, want only a/inside.mp4", segs)
+	}
+}
+
 func TestCollectMergeSegmentsIncludesFMP4AndExcludesOtherTypes(t *testing.T) {
 	db := newSegmentMergeTestDB(t)
 	since := time.Now().Add(-time.Hour)
