@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
@@ -234,16 +235,57 @@ func (s *LocalStorage) OpenFile(ctx context.Context, path string) (File, error) 
 	return &LocalFile{file}, nil
 }
 
+// localObjectPath 校验对象相对路径并拼接到 basePath 下，越界时返回
+// ErrInvalidObjectPath。path 来自数据库/API（可被用户影响），读取路径必须在
+// 拼接前拒绝逃逸，否则 "../" 或绝对路径会把 basePath 之外的文件读出来。
+//
+// 判定顺序：空路径 → 绝对路径/盘符 → 清理后以 ".." 开头 → Join 后用 Rel 复核
+// （同时覆盖 Windows 分隔符变体）。
+func localObjectPath(basePath, path string) (string, error) {
+	if path == "" {
+		return "", ErrInvalidObjectPath
+	}
+	// 显式分隔符前缀：Windows 上 "/etc/passwd" 等 rooted 路径 IsAbs 为 false。
+	if filepath.IsAbs(path) || filepath.VolumeName(path) != "" ||
+		strings.HasPrefix(path, "/") || strings.HasPrefix(path, `\`) {
+		return "", ErrInvalidObjectPath
+	}
+	// 先把 "\" 统一成 "/" 再清理：在 Unix 上 filepath.Clean 不把 "\" 当分隔符，
+	// "a\..\..\b" 会被误判为普通文件名，从而放过越界路径。
+	clean := filepath.Clean(strings.ReplaceAll(path, `\`, "/"))
+	if clean == ".." || hasDotDotPrefix(clean) {
+		return "", ErrInvalidObjectPath
+	}
+	full := filepath.Join(basePath, clean)
+	rel, err := filepath.Rel(filepath.Clean(basePath), full)
+	if err != nil || rel == ".." || hasDotDotPrefix(rel) {
+		return "", ErrInvalidObjectPath
+	}
+	return full, nil
+}
+
+// hasDotDotPrefix 报告 p 是否以 "../" 或 "..\" 开头（两种分隔符都查，
+// 避免平台差异放过越界路径）。
+func hasDotDotPrefix(p string) bool {
+	return strings.HasPrefix(p, "../") || strings.HasPrefix(p, `..\`)
+}
+
 // DownloadTo 把本地存储中的对象复制到调用方指定的本地路径。
 // 实现 storage.Downloader，供录制多段合并等需要本地文件句柄的场景使用。
-// 源文件不存在返回 ErrFileNotFound；失败时删除半成品目标文件。
+// 源路径越界返回 ErrInvalidObjectPath，源文件不存在返回 ErrFileNotFound；
+// 失败时删除半成品目标文件。
 func (s *LocalStorage) DownloadTo(ctx context.Context, path, localPath string) error {
 	basePath, err := s.selectStoragePath()
 	if err != nil {
 		return err
 	}
 
-	src, err := os.Open(filepath.Join(basePath, path))
+	fullPath, err := localObjectPath(basePath, path)
+	if err != nil {
+		return err
+	}
+
+	src, err := os.Open(fullPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ErrFileNotFound

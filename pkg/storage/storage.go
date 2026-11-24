@@ -113,6 +113,8 @@ type Downloader interface {
 	//
 	// 目标已存在时覆盖。源对象不存在必须返回 ErrFileNotFound；失败时不得留下
 	// 半成品文件，否则调用方会把残缺数据当成完整对象继续处理。
+	// 对象路径非法或越出存储根目录返回 ErrInvalidObjectPath（与 ErrFileNotFound
+	// 语义不同：前者是调用方给了坏路径，后者是对象确实不存在）。
 	DownloadTo(ctx context.Context, path, localPath string) error
 }
 
@@ -136,8 +138,11 @@ func CreateStorage(t string, config any) (Storage, error) {
 
 // 错误定义
 var (
-	ErrUnsupportedStorageType   = fmt.Errorf("unsupported storage type")
-	ErrInvalidStorageConfig     = fmt.Errorf("invalid storage config")
+	ErrUnsupportedStorageType = fmt.Errorf("unsupported storage type")
+	ErrInvalidStorageConfig   = fmt.Errorf("invalid storage config")
+	// ErrInvalidObjectPath 表示对象路径非法或越界（空路径、绝对路径、含 ".." 逃逸）。
+	// 与 ErrFileNotFound 区分：这是调用方提供了坏路径，不是对象不存在。
+	ErrInvalidObjectPath        = fmt.Errorf("invalid object path")
 	ErrFileNotFound             = fmt.Errorf("file not found")
 	ErrStorageNotAvailable      = fmt.Errorf("storage not available")
 	ErrStorageTypeNotConfigured = fmt.Errorf("storage type not configured")
