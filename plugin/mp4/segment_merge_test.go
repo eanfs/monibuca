@@ -37,9 +37,17 @@ func TestCollectMergeSegmentsFiltersWindowAndStream(t *testing.T) {
 	}
 	insert("cam/a", "a/1.mp4", since.Add(time.Minute), since.Add(2*time.Minute))
 	insert("cam/a", "a/2.mp4", since.Add(3*time.Minute), since.Add(4*time.Minute))
-	insert("cam/a", "a/old.mp4", since.Add(-time.Hour), since.Add(-59*time.Minute)) // 窗口外
-	insert("cam/b", "b/1.mp4", since.Add(time.Minute), since.Add(2*time.Minute))    // 别的流
-	insert("cam/a", "a/pending.mp4", since.Add(5*time.Minute), time.Time{})         // 未定稿
+	// 窗口外：显式把入库时间（created_at）设到 since 之前；否则 gorm 会自动填当前
+	// 时间，这条就不是「窗口外」了。
+	if err := db.Create(&m7s.RecordStream{
+		StreamPath: "cam/a", FilePath: "a/old.mp4", StorageType: "s3", Type: "mp4",
+		StartTime: since.Add(-time.Hour), EndTime: since.Add(-59 * time.Minute),
+		CreatedAt: since.Add(-time.Hour),
+	}).Error; err != nil {
+		t.Fatalf("insert a/old.mp4: %v", err)
+	}
+	insert("cam/b", "b/1.mp4", since.Add(time.Minute), since.Add(2*time.Minute)) // 别的流
+	insert("cam/a", "a/pending.mp4", since.Add(5*time.Minute), time.Time{})      // 未定稿
 
 	segs, err := collectMergeSegments(db, "cam/a", since)
 	if err != nil {
@@ -50,6 +58,35 @@ func TestCollectMergeSegmentsFiltersWindowAndStream(t *testing.T) {
 	}
 	if segs[0].FilePath != "a/1.mp4" || segs[1].FilePath != "a/2.mp4" {
 		t.Fatalf("order = %v", segs)
+	}
+}
+
+// TestCollectMergeSegmentsKeepsFirstSegmentStartedBeforeSince 钉住首段不能因
+// start_time 早于 since 被丢掉：录制任务启动与登记合并意图之间有几十毫秒的差。
+func TestCollectMergeSegmentsKeepsFirstSegmentStartedBeforeSince(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	since := time.Now().Add(-time.Hour)
+	segs := []m7s.RecordStream{
+		{StreamPath: "cam/a", FilePath: "a/1.mp4", StorageType: "s3", Type: "mp4",
+			StartTime: since.Add(-20 * time.Millisecond), EndTime: since.Add(time.Minute)},
+		{StreamPath: "cam/a", FilePath: "a/2.mp4", StorageType: "s3", Type: "mp4",
+			StartTime: since.Add(2 * time.Minute), EndTime: since.Add(3 * time.Minute)},
+	}
+	for i := range segs {
+		if err := db.Create(&segs[i]).Error; err != nil {
+			t.Fatalf("insert %s: %v", segs[i].FilePath, err)
+		}
+	}
+
+	got, err := collectMergeSegments(db, "cam/a", since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2 (首段不得因 start_time 早于 since 被丢弃)", len(got))
+	}
+	if got[0].FilePath != "a/1.mp4" || got[1].FilePath != "a/2.mp4" {
+		t.Fatalf("order = %v", got)
 	}
 }
 
