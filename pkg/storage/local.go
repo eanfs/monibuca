@@ -250,6 +250,9 @@ func (s *LocalStorage) LocateWithin(path string, storageLevel int) (base, rel st
 		}
 		rel = r
 	}
+	if isStorageRootTarget(rel) {
+		return "", "", ErrInvalidObjectPath
+	}
 
 	root, err := os.OpenRoot(base)
 	if err != nil {
@@ -378,6 +381,19 @@ func hasDotDotPrefix(p string) bool {
 	return strings.HasPrefix(p, "../") || strings.HasPrefix(p, `..\`)
 }
 
+// isStorageRootTarget 报告根内相对路径 rel 是否指向存储根本身（或其祖先）：
+// 空、"."、".."、绝对路径都意味着删除/写入会落在根之外或根上。cwd 作为存储根
+// 被允许后，这类目标必须单独拒绝——否则 Delete(".", "") 就可能是整目录操作。
+// （objectRelPath/relativeWithin 已经在词法层拒绝同样的输入，这里是入口处的
+// 显式复核：安全边界不应只依赖下游实现的一个细节。）
+func isStorageRootTarget(rel string) bool {
+	switch filepath.Clean(rel) {
+	case "", ".", "..":
+		return true
+	}
+	return filepath.IsAbs(rel)
+}
+
 // DownloadTo 把本地存储中的对象复制到调用方指定的本地路径。
 // 实现 storage.Downloader，供录制多段合并等需要本地文件句柄的场景使用。
 // 源路径越界返回 ErrInvalidObjectPath，源文件不存在返回 ErrFileNotFound；
@@ -431,23 +447,20 @@ func (s *LocalStorage) DownloadTo(ctx context.Context, path, localPath string) e
 
 var _ Downloader = (*LocalStorage)(nil)
 
-// isUnsafeStorageRoot 报告存储根是否不适合作为删除范围：文件系统根，或进程
-// 工作目录。registry 在未配置 storage.local 时会默认注入 "."，这样得到的根
-// 就是 cwd；把 cwd 当作可删除范围，等于允许删除 cwd 下的任何文件（db/、logs/
-// 都在里面），「限定在存储根内」的保护就失效了。
+// isUnsafeStorageRoot 报告存储根是否为文件系统根（Unix 的 "/" 或 Windows 盘符根）。
+//
+// cwd 允许作为存储根：registry 在未配置 storage.local 时会隐式注入 "."，v5.3.x
+// 的默认部署就是按 cwd 工作的；若在这里拒绝 cwd，默认部署的 /api/record/delete
+// 会全部失败、本地合并每场都产生一条存储告警。危险来自把「根自身或其祖先」当
+// 删除目标，而不是根本身不够具体——这由 objectRelPath/relativeWithin 对空路径、
+// "."、".." 的拒绝以及删除路径全程使用的 os.Root 共同兜住。
 func isUnsafeStorageRoot(root string) bool {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return true
 	}
 	clean := filepath.Clean(abs)
-	if clean == filepath.Dir(clean) { // "/" 或 Windows 盘符根
-		return true
-	}
-	if wd, err := os.Getwd(); err == nil && clean == filepath.Clean(wd) {
-		return true
-	}
-	return false
+	return clean == filepath.Dir(clean) // "/" 或 Windows 盘符根
 }
 
 func (s *LocalStorage) Delete(ctx context.Context, path string) error {
@@ -463,6 +476,9 @@ func (s *LocalStorage) Delete(ctx context.Context, path string) error {
 	relPath, err := objectRelPath(path)
 	if err != nil {
 		return err
+	}
+	if isStorageRootTarget(relPath) {
+		return ErrInvalidObjectPath
 	}
 	// 与 DownloadTo 同理用 os.Root：删除时若有中间段是符号链接，内核侧
 	// 保证不会把删除操作重定向到 basePath 之外，也避免校验后的 TOCTOU。
@@ -487,6 +503,9 @@ func (s *LocalStorage) DeleteFromStorageLevel(ctx context.Context, path string, 
 	relPath, err := objectRelPath(path)
 	if err != nil {
 		return err
+	}
+	if isStorageRootTarget(relPath) {
+		return ErrInvalidObjectPath
 	}
 	basePath := s.GetStoragePath(storageLevel)
 	if isUnsafeStorageRoot(basePath) {
@@ -538,6 +557,11 @@ func (s *LocalStorage) RemoveWithin(p string) error {
 		}
 		rel, err := relativeWithin(absBase, p)
 		if err != nil {
+			continue
+		}
+		if isStorageRootTarget(rel) {
+			// 目标是存储根本身：换下一个根再判，全部不匹配时统一返回
+			// ErrInvalidObjectPath。
 			continue
 		}
 		root, err := os.OpenRoot(absBase)

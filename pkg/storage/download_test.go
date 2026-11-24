@@ -230,26 +230,47 @@ func TestLocalStorageRemoveWithinRejectsSiblingPrefix(t *testing.T) {
 	}
 }
 
-// TestLocalStorageDeleteRefusesUnsafeRoot 钉住删除范围不能是进程 cwd 或文件
-// 系统根：registry 在未配置 storage.local 时默认注入 "."，根就是 cwd，此时
-// 「限定在存储根内」等于允许删除 cwd 下任何文件（db/、logs/ 都在里面）。
-func TestLocalStorageDeleteRefusesUnsafeRoot(t *testing.T) {
+// TestLocalStorageDeleteWithCwdRoot 钉住 FIX-6：cwd 作为存储根时，普通相对路径的
+// 删除必须成功（否则 registry 隐式注入 "." 的默认部署里 /api/record/delete 全失败）；
+// 但指向存储根本身的 ""/"." 与文件系统根仍必须拒绝。
+//
+// 用 t.Chdir 把进程 cwd 切到临时目录，避免在仓库目录里造/删文件。
+func TestLocalStorageDeleteWithCwdRoot(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
 	st, err := NewLocalStorage(map[string]any{"path": "."})
 	if err != nil {
 		t.Fatalf("NewLocalStorage: %v", err)
 	}
-	if err := st.Delete(context.Background(), "m7s.db"); !errors.Is(err, ErrInvalidObjectPath) {
-		t.Fatalf("Delete with cwd root err = %v, want ErrInvalidObjectPath", err)
+	if err := os.MkdirAll(filepath.Join(dir, "rec"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if err := st.DeleteFromStorageLevel(context.Background(), "m7s.db", 1); !errors.Is(err, ErrInvalidObjectPath) {
-		t.Fatalf("DeleteFromStorageLevel with cwd root err = %v, want ErrInvalidObjectPath", err)
+	obj := filepath.Join(dir, "rec", "a.mp4")
+	if err := os.WriteFile(obj, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.Delete(context.Background(), "rec/a.mp4"); err != nil {
+		t.Fatalf("Delete(valid relative) with cwd root err = %v, want nil", err)
+	}
+	if _, statErr := os.Stat(obj); !os.IsNotExist(statErr) {
+		t.Fatalf("object should be deleted, stat err = %v", statErr)
+	}
+
+	for _, target := range []string{"", ".", "./"} {
+		if err := st.Delete(context.Background(), target); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Fatalf("Delete(%q) err = %v, want ErrInvalidObjectPath", target, err)
+		}
+		if err := st.DeleteFromStorageLevel(context.Background(), target, 1); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Fatalf("DeleteFromStorageLevel(%q) err = %v, want ErrInvalidObjectPath", target, err)
+		}
 	}
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("Getwd: %v", err)
 	}
-	if err := st.RemoveWithin(filepath.Join(wd, "m7s.db")); !errors.Is(err, ErrInvalidObjectPath) {
-		t.Fatalf("RemoveWithin with cwd root err = %v, want ErrInvalidObjectPath", err)
+	if err := st.RemoveWithin(wd); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("RemoveWithin(storage root itself) err = %v, want ErrInvalidObjectPath", err)
 	}
 
 	rootStore, err := NewLocalStorage(map[string]any{"path": string(filepath.Separator)})
@@ -451,15 +472,47 @@ func countOpenFDs(t *testing.T) int {
 	return len(entries)
 }
 
-// TestLocalStorageLocateWithinRefusesUnsafeRoot 钉住「存储根不能是 cwd/文件系统根」
-// 对写入路径同样生效：registry 默认注入 "." 时不能把任意 cwd 路径解析为可写目标。
-func TestLocalStorageLocateWithinRefusesUnsafeRoot(t *testing.T) {
+// TestLocalStorageLocateWithinCwdRoot 钉住 FIX-6：cwd 允许作为存储根（registry
+// 未配置 storage.local 时的隐式默认），合法相对路径必须能解析；但指向存储根本身
+// 的 ""/"." 仍须拒绝，文件系统根也仍拒绝。
+func TestLocalStorageLocateWithinCwdRoot(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
 	st, err := NewLocalStorage(map[string]any{"path": "."})
 	if err != nil {
 		t.Fatalf("NewLocalStorage: %v", err)
 	}
-	if _, _, err := st.LocateWithin("m7s.db", 1); !errors.Is(err, ErrInvalidObjectPath) {
-		t.Fatalf("LocateWithin with cwd root err = %v, want ErrInvalidObjectPath", err)
+	if err := os.MkdirAll(filepath.Join(dir, "cam"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "cam", "a.mp4")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	base, rel, err := st.LocateWithin("cam/a.mp4", 1)
+	if err != nil {
+		t.Fatalf("LocateWithin(valid relative) with cwd root err = %v, want nil", err)
+	}
+	resolved, err := filepath.Abs(filepath.Join(base, rel))
+	if err != nil {
+		t.Fatalf("abs resolved path: %v", err)
+	}
+	if resolved != target {
+		t.Fatalf("LocateWithin = (%q, %q) -> %q, want %q", base, rel, resolved, target)
+	}
+	for _, bad := range []string{"", ".", "./"} {
+		if _, _, err := st.LocateWithin(bad, 1); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Fatalf("LocateWithin(%q) err = %v, want ErrInvalidObjectPath", bad, err)
+		}
+	}
+
+	rootStore, err := NewLocalStorage(map[string]any{"path": string(filepath.Separator)})
+	if err != nil {
+		t.Skipf("cannot construct filesystem-root store: %v", err)
+	}
+	if _, _, err := rootStore.LocateWithin("etc/passwd", 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("LocateWithin with filesystem root err = %v, want ErrInvalidObjectPath", err)
 	}
 }
 
