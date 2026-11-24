@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -214,10 +215,19 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 	totalSize := sumSizes(sizes)
 
 	// 分支准备（临时目录/磁盘检查）在读写标记之前完成，保持「空间不足不动任何东西」。
-	var tempDir, localTarget string
+	var tempDir, localBase, localRel, localTarget string
 	keepTemp := false
+	first := segs[0]
 	if useLocal {
-		localTarget = inputs[0]
+		// 首段的替换必须经由 os.Root：LocateWithin 的校验与真正 rename 之间，
+		// 路径上的符号链接可能被替换（TOCTOU）。这里只解析，句柄在 produceLocal
+		// 内打开并在单次替换期间持有。
+		base, rel, err := storages[0].(*storage.LocalStorage).LocateWithin(first.FilePath, first.StorageLevel)
+		if err != nil {
+			return fmt.Errorf("segment merge: 首段 %q 路径不在存储根内: %w", first.FilePath, err)
+		}
+		localBase, localRel = base, rel
+		localTarget = filepath.Join(localBase, localRel)
 		if err := t.checkMergeDiskSpace(filepath.Dir(localTarget), totalSize, localMergeDiskFactor); err != nil {
 			return err
 		}
@@ -244,7 +254,6 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		}
 	}
 
-	first := segs[0]
 	marker, err := t.readMergeMarker(ctx, storages[0], first)
 	if err != nil {
 		return fmt.Errorf("segment merge: 读取合并标记失败: %w", err)
@@ -294,7 +303,7 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 
 	var duration time.Duration
 	if useLocal {
-		duration, err = t.produceLocal(ctx, cfg, segs, inputs, localTarget, totalSize)
+		duration, err = t.produceLocal(ctx, cfg, segs, inputs, localBase, localRel, totalSize)
 	} else {
 		var finalized bool
 		duration, finalized, err = t.produceObject(ctx, cfg, segs, storages, tempDir, totalSize)
@@ -315,7 +324,7 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		return err
 	}
 	if useLocal {
-		t.removeSegmentSidecars(localTarget)
+		t.removeSegmentSidecars(localBase, localRel)
 	}
 	return nil
 }
@@ -328,22 +337,45 @@ func segmentIDs(segs []m7s.RecordStream) []uint {
 	return ids
 }
 
+// openLocalRoot 解析 path 到存储根内的相对名，并打开该根的 os.Root 句柄；
+// 调用方负责 Close。标记文件与本地产物的所有读写/删除都走这里：os.Root 让
+// 校验点与使用点使用同一个根，避免字符串路径在校验之后被替换成指向根外的
+// 符号链接（TOCTOU）。
+func openLocalRoot(local *storage.LocalStorage, path string, storageLevel int) (*os.Root, string, error) {
+	base, rel, err := local.LocateWithin(path, storageLevel)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, "", storage.ErrFileNotFound
+		}
+		return nil, "", fmt.Errorf("failed to open storage root: %w", err)
+	}
+	return root, rel, nil
+}
+
 // readMergeMarker 读取首段的合并标记；标记不存在返回 (nil, nil)。
 // 除「不存在」外的任何读取/解码错误都返回错误——标记损坏时不得盲合并。
 func (t *SegmentMergeTask) readMergeMarker(ctx context.Context, st storage.Storage, seg m7s.RecordStream) (*segmentMergeMarker, error) {
 	path := seg.FilePath + mergeMarkerSuffix
 	var data []byte
 	if local, ok := st.(*storage.LocalStorage); ok {
-		abs, err := local.FullPathWithin(path, seg.StorageLevel)
+		root, rel, err := openLocalRoot(local, path, seg.StorageLevel)
 		if err != nil {
 			return nil, err
 		}
-		data, err = os.ReadFile(abs)
+		data, err = root.ReadFile(rel)
+		closeErr := root.Close()
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
+		}
+		if closeErr != nil {
+			return nil, closeErr
 		}
 	} else {
 		f, err := st.OpenFile(ctx, path)
@@ -381,11 +413,12 @@ func (t *SegmentMergeTask) writeMergeMarker(ctx context.Context, st storage.Stor
 	}
 	path := seg.FilePath + mergeMarkerSuffix
 	if local, ok := st.(*storage.LocalStorage); ok {
-		abs, err := local.FullPathWithin(path, seg.StorageLevel)
+		root, rel, err := openLocalRoot(local, path, seg.StorageLevel)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(abs, data, 0o644)
+		writeErr := root.WriteFile(rel, data, 0o644)
+		return errors.Join(writeErr, root.Close())
 	}
 	f, err := st.CreateFile(ctx, path)
 	if err != nil {
@@ -405,11 +438,15 @@ func (t *SegmentMergeTask) removeMergeMarker(ctx context.Context, st storage.Sto
 	path := seg.FilePath + mergeMarkerSuffix
 	var err error
 	if local, ok := st.(*storage.LocalStorage); ok {
-		var abs string
-		abs, err = local.FullPathWithin(path, seg.StorageLevel)
-		if err == nil {
-			if rmErr := os.Remove(abs); rmErr != nil && !os.IsNotExist(rmErr) {
+		root, rel, locErr := openLocalRoot(local, path, seg.StorageLevel)
+		if locErr != nil {
+			err = locErr
+		} else {
+			if rmErr := root.Remove(rel); rmErr != nil && !os.IsNotExist(rmErr) {
 				err = rmErr
+			}
+			if closeErr := root.Close(); closeErr != nil && err == nil {
+				err = closeErr
 			}
 		}
 	} else {
@@ -451,15 +488,19 @@ func (t *SegmentMergeTask) measureSegments(ctx context.Context, segs []m7s.Recor
 	inputs := make([]string, len(segs))
 	for i, seg := range segs {
 		local := storages[i].(*storage.LocalStorage)
-		abs, err := local.FullPathWithin(seg.FilePath, seg.StorageLevel)
+		root, rel, err := openLocalRoot(local, seg.FilePath, seg.StorageLevel)
 		if err != nil {
 			return nil, nil, fmt.Errorf("segment merge: 段 %q 路径不在存储根内: %w", seg.FilePath, err)
 		}
-		info, err := os.Stat(abs)
-		if err != nil {
-			return nil, nil, fmt.Errorf("segment merge: 读取段 %q 大小失败: %w", seg.FilePath, err)
+		info, statErr := root.Stat(rel)
+		closeErr := root.Close()
+		if statErr != nil {
+			return nil, nil, fmt.Errorf("segment merge: 读取段 %q 大小失败: %w", seg.FilePath, statErr)
 		}
-		inputs[i] = abs
+		if closeErr != nil {
+			return nil, nil, fmt.Errorf("segment merge: 关闭存储根失败: %w", closeErr)
+		}
+		inputs[i] = filepath.Join(root.Name(), rel)
 		if info.Size() > 0 {
 			sizes[i] = info.Size()
 		}
@@ -470,16 +511,32 @@ func (t *SegmentMergeTask) measureSegments(ctx context.Context, segs []m7s.Recor
 // produceLocal 在本地存储上生成合并产物并原子替换首段：ffmpeg 直接读原文件
 // （只读），产物写在首段同目录的隐藏临时文件里，成功后 rename 替换；失败时
 // 目标文件全程未被触碰。
-func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, inputs []string, target string, totalSize int64) (time.Duration, error) {
-	merged, err := createMergeTempFile(filepath.Dir(target))
+//
+// base/rel 来自 LocateWithin。替换既有文件必须走同一个 os.Root 句柄：
+// 校验与使用之间路径上的符号链接可能被替换（TOCTOU），用字符串重新拼接后再
+// os.Rename 会让替换落到存储根之外。临时文件是本任务新建的，创建可用字符串
+// 路径；chmod/rename/删除都必须在 root 内完成。
+func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, inputs []string, base, rel string, totalSize int64) (time.Duration, error) {
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return 0, fmt.Errorf("segment merge: 打开存储根失败: %w", err)
+	}
+	defer root.Close()
+
+	merged, err := createMergeTempFile(filepath.Join(base, filepath.Dir(rel)))
 	if err != nil {
 		return 0, err
+	}
+	tmpRel, err := filepath.Rel(base, merged)
+	if err != nil || tmpRel == ".." || strings.HasPrefix(tmpRel, ".."+string(filepath.Separator)) {
+		_ = os.Remove(merged)
+		return 0, fmt.Errorf("segment merge: 合并临时文件不在存储根内: %q", merged)
 	}
 	// 未成功 rename 前临时产物都归本任务，必须删除；rename 成功后路径已不存在。
 	replaced := false
 	defer func() {
 		if !replaced {
-			if rmErr := os.Remove(merged); rmErr != nil && !os.IsNotExist(rmErr) {
+			if rmErr := root.Remove(tmpRel); rmErr != nil && !os.IsNotExist(rmErr) {
 				t.Warn("segment merge: remove temp file failed", "path", merged, "error", rmErr)
 			}
 		}
@@ -493,10 +550,12 @@ func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, 
 		return 0, err
 	}
 	// CreateTemp 建的文件是 0600；恢复录制文件的常规权限，避免共享目录/外部工具读不到。
-	if err := os.Chmod(merged, 0o644); err != nil {
+	// Root.Chmod 在 Unix 上对「目标被换成符号链接」有竞态，但 tmpRel 是本任务刚创建
+	// 的文件，接受该残差；Rename 的目标必须走 root。
+	if err := root.Chmod(tmpRel, 0o644); err != nil {
 		return 0, fmt.Errorf("segment merge: 设置合并产物权限失败: %w", err)
 	}
-	if err := os.Rename(merged, target); err != nil {
+	if err := root.Rename(tmpRel, rel); err != nil {
 		return 0, fmt.Errorf("segment merge: 替换首段文件失败: %w", err)
 	}
 	replaced = true
@@ -693,11 +752,20 @@ func (t *SegmentMergeTask) applyMergeResult(ctx context.Context, cfg mergeSettin
 
 // removeSegmentSidecars 尽力删除首段遗留的恢复 sidecar。合并把首段替换成了
 // progressive MP4，旧 sidecar 若残留，启动恢复会按旧索引为同一路径再插一行。
-func (t *SegmentMergeTask) removeSegmentSidecars(target string) {
+// 删除同样走 os.Root：sidecar 是既有文件，字符串路径在校验后可能被替换。
+func (t *SegmentMergeTask) removeSegmentSidecars(base, rel string) {
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Warn("segment merge: open storage root for sidecar cleanup failed",
+			"base", base, "error", err)
+		return
+	}
+	defer root.Close()
 	for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
-		p := target + suffix
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			t.Warn("segment merge: remove stale sidecar failed", "path", p, "error", err)
+		p := rel + suffix
+		if err := root.Remove(p); err != nil && !os.IsNotExist(err) {
+			t.Warn("segment merge: remove stale sidecar failed",
+				"path", filepath.Join(base, p), "error", err)
 		}
 	}
 }

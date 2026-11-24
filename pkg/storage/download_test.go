@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -336,7 +337,7 @@ func TestLocalStorageFullPathWithin(t *testing.T) {
 	if got, err := st.FullPathWithin("b.mp4", 2); err != nil || got != backupObj {
 		t.Fatalf("FullPathWithin(relative, level=2) = %q, %v; want %q", got, err, backupObj)
 	}
-	// 绝对路径在根内：原样返回。
+	// 绝对路径在根内：返回规范化形式。
 	if got, err := st.FullPathWithin(inside, 1); err != nil || got != inside {
 		t.Fatalf("FullPathWithin(abs inside) = %q, %v; want %q", got, err, inside)
 	}
@@ -358,6 +359,86 @@ func TestLocalStorageFullPathWithin(t *testing.T) {
 	if _, err := st.FullPathWithin("link.mp4", 1); !errors.Is(err, ErrInvalidObjectPath) {
 		t.Fatalf("FullPathWithin(symlink escape) err = %v, want ErrInvalidObjectPath", err)
 	}
+}
+
+// TestLocalStorageLocateWithinRejectsDotDot 钉住 F1：绝对路径的原始输入含
+// ".." 段时一律拒绝（包括仍落在根内的写法）。词法 relativeWithin 与内核解析
+// 在符号链接下可能给出不同结果，只接受不需要 ".." 的规范 DB 路径是最稳的策略。
+func TestLocalStorageLocateWithinRejectsDotDot(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "a.mp4"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": dir})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+
+	sep := string(filepath.Separator)
+	// 注意不能先用 filepath.Join 构造：Join 会 Clean 掉 ".."，原始输入就消失了。
+	paths := []string{
+		dir + sep + "sub" + sep + ".." + sep + ".." + sep + "escape.mp4", // 逃出根
+		dir + sep + "sub" + sep + ".." + sep + "a.mp4",                   // 仍在根内也拒绝：有意的严格策略
+		"/tmp/x/../y.mp4",
+	}
+	for _, path := range paths {
+		if got, err := st.FullPathWithin(path, 1); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Fatalf("FullPathWithin(%q) = %q, %v; want ErrInvalidObjectPath", path, got, err)
+		}
+		if _, _, err := st.LocateWithin(path, 1); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Fatalf("LocateWithin(%q) err = %v, want ErrInvalidObjectPath", path, err)
+		}
+	}
+
+	// 不含 ".." 的规范绝对路径仍可解析。
+	want := filepath.Join(dir, "sub", "a.mp4")
+	base, rel, err := st.LocateWithin(want, 1)
+	if err != nil || base != dir || rel != filepath.Join("sub", "a.mp4") {
+		t.Fatalf("LocateWithin(canonical) = %q, %q, %v; want %q, %q", base, rel, err, dir, filepath.Join("sub", "a.mp4"))
+	}
+}
+
+// TestLocalStorageLocateWithinDoesNotLeakFD 钉住 F3：校验「文件尚不存在」的
+// 路径不得留下未关闭的目录句柄（旧实现用 OpenRoot 校验父目录，拿到句柄后既没
+// 关闭也没使用）。
+func TestLocalStorageLocateWithinDoesNotLeakFD(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fd 计数依赖 /proc/self/fd")
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": dir})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	target := filepath.Join(dir, "sub", "new.mp4")
+	// 预热一次后再取基线，排除一次性资源（如首次打开存储根）的干扰。
+	if _, err := st.FullPathWithin(target, 1); err != nil {
+		t.Fatalf("FullPathWithin(new file) err = %v, want nil", err)
+	}
+	before := countOpenFDs(t)
+	for i := 0; i < 3; i++ {
+		if _, err := st.FullPathWithin(target, 1); err != nil {
+			t.Fatalf("FullPathWithin(new file) call %d err = %v, want nil", i, err)
+		}
+	}
+	if after := countOpenFDs(t); after > before {
+		t.Fatalf("open fd count grew from %d to %d after validating a non-existent path", before, after)
+	}
+}
+
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+	return len(entries)
 }
 
 // TestLocalStorageFullPathWithinRefusesUnsafeRoot 钉住「存储根不能是 cwd/文件系统根」

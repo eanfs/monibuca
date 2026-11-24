@@ -186,57 +186,86 @@ func (s *LocalStorage) GetFullPath(relativePath string, storageLevel int) string
 	return filepath.Join(basePath, relativePath)
 }
 
-// FullPathWithin 返回 path 在指定存储级别根目录下的绝对路径，并在词法+内核两侧
-// 校验其不会逃出存储根。绝对路径按 relativeWithin 校验后原样返回；相对路径按
-// objectRelPath 校验后与 GetStoragePath(level) 拼接。
+// hasDotDotSegment 报告原始路径按 "/" 或 "\" 分段后是否含有 ".." 段。
+// 绝对路径的校验必须看原始输入：先 Clean 再比较会让
+// "/store/link/../x"（link 指向根外）这类「校验的路径」与「内核解析的路径」
+// 不一致，形成校验器-消费者解析差异。
+func hasDotDotSegment(path string) bool {
+	for _, comp := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if comp == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// LocateWithin 校验并规范化 path，返回其所在存储根的绝对路径 base 与根内相对名 rel。
+// 调用方对既有文件的任何读写/替换都必须通过 os.OpenRoot(base) 操作 rel，
+// 不得用字符串重新拼接后直接 os.* 打开（校验与使用之间可能被替换符号链接）。
 //
-// 写入路径（如多段合并把产物 rename 到首段位置）不能直接用 GetFullPath：它只
-// 做 Join，DB 里的 "../" 或指向根外的符号链接会让写入落到存储根之外。内核侧用
-// os.Root 复核：路径已存在时 Stat（符号链接越界会失败）；尚不存在时校验父目录
-// 链，供即将写入的产物路径使用。
-func (s *LocalStorage) FullPathWithin(path string, storageLevel int) (string, error) {
+// 绝对路径输入只允许落在对应存储根内，且原始输入含 ".." 段时一律拒绝：合法的
+// 绝对 DB 路径不需要 ".."，而带 ".." 的组合在符号链接下可能让词法校验与内核
+// 解析给出不同结果。相对路径按 objectRelPath 校验（含 Win32 尾部空格/点归一化）。
+// 内核侧用 os.Root 复核：路径已存在时 Stat（符号链接越界会失败）；尚不存在时
+// 要求父目录链在根内且存在（父目录不存在/逃逸均返回 ErrInvalidObjectPath）。
+func (s *LocalStorage) LocateWithin(path string, storageLevel int) (base, rel string, err error) {
 	if storageLevel == 0 {
 		storageLevel = 1
 	}
-	base := s.GetStoragePath(storageLevel)
+	base = s.GetStoragePath(storageLevel)
 	if isUnsafeStorageRoot(base) {
-		return "", ErrInvalidObjectPath
+		return "", "", ErrInvalidObjectPath
 	}
 
-	var rel, abs string
 	if filepath.IsAbs(path) {
+		if hasDotDotSegment(path) {
+			return "", "", ErrInvalidObjectPath
+		}
 		r, err := relativeWithin(base, path)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		rel, abs = r, path
+		rel = r
 	} else {
 		r, err := objectRelPath(path)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		rel, abs = r, filepath.Join(base, r)
+		rel = r
 	}
 
 	root, err := os.OpenRoot(base)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", ErrFileNotFound
+			return "", "", ErrFileNotFound
 		}
-		return "", fmt.Errorf("failed to open storage root: %w", err)
+		return "", "", fmt.Errorf("failed to open storage root: %w", err)
 	}
 	defer root.Close()
 	if _, statErr := root.Stat(rel); statErr != nil {
 		if !os.IsNotExist(statErr) {
 			// 符号链接逃逸等：内核侧拒绝。
-			return "", ErrInvalidObjectPath
+			return "", "", ErrInvalidObjectPath
 		}
-		// 文件尚不存在：至少要求父目录链在根内且存在。
-		if _, dirErr := root.OpenRoot(filepath.Dir(rel)); dirErr != nil {
-			return "", ErrInvalidObjectPath
+		// 文件尚不存在：至少要求父目录链在根内且存在。用 Stat 而不是
+		// OpenRoot，避免为一次校验额外持有一个目录句柄（忘了关闭就是 fd 泄漏）。
+		if _, dirErr := root.Stat(filepath.Dir(rel)); dirErr != nil {
+			return "", "", ErrInvalidObjectPath
 		}
 	}
-	return abs, nil
+	return base, rel, nil
+}
+
+// FullPathWithin 返回 path 在指定存储级别根目录下的规范化绝对路径。
+// 它是 LocateWithin 的薄封装，仅供创建本任务自己的新临时文件名；需要改写/替换
+// 既有文件时必须直接用 LocateWithin + os.OpenRoot（字符串路径在校验之后可能
+// 被替换成指向根外的符号链接）。
+func (s *LocalStorage) FullPathWithin(path string, storageLevel int) (string, error) {
+	base, rel, err := s.LocateWithin(path, storageLevel)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, rel), nil
 }
 
 func (s *LocalStorage) CreateFile(ctx context.Context, path string) (File, error) {
