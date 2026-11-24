@@ -235,13 +235,13 @@ func (s *LocalStorage) OpenFile(ctx context.Context, path string) (File, error) 
 	return &LocalFile{file}, nil
 }
 
-// localObjectPath 校验对象相对路径并拼接到 basePath 下，越界时返回
-// ErrInvalidObjectPath。path 来自数据库/API（可被用户影响），读取路径必须在
-// 拼接前拒绝逃逸，否则 "../" 或绝对路径会把 basePath 之外的文件读出来。
+// objectRelPath 校验并归一化对象相对路径（词法第一道防线），越界时返回
+// ErrInvalidObjectPath。path 来自数据库/API（可被用户影响），任何会逃出
+// basePath 的写法都必须在拼接前拒绝。
 //
-// 判定顺序：空路径 → 绝对路径/盘符 → 清理后以 ".." 开头 → Join 后用 Rel 复核
-// （同时覆盖 Windows 分隔符变体）。
-func localObjectPath(basePath, path string) (string, error) {
+// 判定顺序：空路径 → 绝对路径/盘符 → 清理后为 "." 或以 ".." 开头 →
+// 按 Win32 规则复核每个路径段。
+func objectRelPath(path string) (string, error) {
 	if path == "" {
 		return "", ErrInvalidObjectPath
 	}
@@ -253,15 +253,18 @@ func localObjectPath(basePath, path string) (string, error) {
 	// 先把 "\" 统一成 "/" 再清理：在 Unix 上 filepath.Clean 不把 "\" 当分隔符，
 	// "a\..\..\b" 会被误判为普通文件名，从而放过越界路径。
 	clean := filepath.Clean(strings.ReplaceAll(path, `\`, "/"))
-	if clean == ".." || hasDotDotPrefix(clean) {
+	if clean == "." || clean == ".." || hasDotDotPrefix(clean) {
 		return "", ErrInvalidObjectPath
 	}
-	full := filepath.Join(basePath, clean)
-	rel, err := filepath.Rel(filepath.Clean(basePath), full)
-	if err != nil || rel == ".." || hasDotDotPrefix(rel) {
-		return "", ErrInvalidObjectPath
+	// Win32 会裁掉每个路径段末尾的空格与点，于是 ".. " / ".. ." 这类段在
+	// 词法上并不是 ".."，内核解析时却等同于父目录。按内核的归一化规则复核。
+	for _, comp := range strings.Split(clean, "/") {
+		switch trimmed := strings.TrimRight(comp, " ."); trimmed {
+		case "", ".", "..":
+			return "", ErrInvalidObjectPath
+		}
 	}
-	return full, nil
+	return clean, nil
 }
 
 // hasDotDotPrefix 报告 p 是否以 "../" 或 "..\" 开头（两种分隔符都查，
@@ -280,12 +283,23 @@ func (s *LocalStorage) DownloadTo(ctx context.Context, path, localPath string) e
 		return err
 	}
 
-	fullPath, err := localObjectPath(basePath, path)
+	relPath, err := objectRelPath(path)
 	if err != nil {
 		return err
 	}
 
-	src, err := os.Open(fullPath)
+	// os.Root 把打开操作在内核侧限制在 basePath 内：词法校验拦不住的平台
+	// 差异（Win32 对路径段尾部空格/点的归一化）与指向根外的符号链接由它兜底。
+	root, err := os.OpenRoot(basePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to open storage root: %w", err)
+	}
+	defer root.Close()
+
+	src, err := root.Open(relPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ErrFileNotFound
@@ -317,8 +331,13 @@ func (s *LocalStorage) Delete(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	fullPath := filepath.Join(basePath, path)
-	return os.Remove(fullPath)
+	// 删除是不可逆操作：路径同样来自 DB/API，越界时必须拒绝而不是删到
+	// basePath 之外（多段合并会用它清理原段对象）。
+	relPath, err := objectRelPath(path)
+	if err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(basePath, relPath))
 }
 
 func (s *LocalStorage) Exists(ctx context.Context, path string) (bool, error) {

@@ -77,6 +77,70 @@ func TestLocalStorageDownloadToRejectsEscapingPath(t *testing.T) {
 	}
 }
 
+// TestObjectRelPathRejectsWindowsNormalization 钉住 Win32 归一化绕过：
+// Win32 会裁掉路径段末尾的空格与点，".. " / ".. ." 在词法上不是 ".."，
+// 内核解析时却等同父目录。纯词法校验必须按同样规则复核。
+func TestObjectRelPathRejectsWindowsNormalization(t *testing.T) {
+	for _, path := range []string{".. ", ".. .", ".. /x", ".. ./x", `.. \x`, "a/.. /x", ".", ".."} {
+		if _, err := objectRelPath(path); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Errorf("objectRelPath(%q) err = %v, want ErrInvalidObjectPath", path, err)
+		}
+	}
+	// 正常文件名（含点、含子目录）不受影响。
+	for _, path := range []string{"a.mp4", "sub/a.mp4", "a.b/c.mp4"} {
+		if _, err := objectRelPath(path); err != nil {
+			t.Errorf("objectRelPath(%q) err = %v, want nil", path, err)
+		}
+	}
+}
+
+// TestLocalStorageDownloadToRejectsSymlinkEscape 钉住符号链接逃逸：
+// basePath 内指向外部的链接必须被拒绝（os.Root 在内核侧兜底），
+// 而不是把链接目标的内容复制出来。
+func TestLocalStorageDownloadToRejectsSymlinkEscape(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.mp4")
+	if err := os.WriteFile(secret, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(dir, "link.mp4")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": dir})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "copy.mp4")
+	if err := st.DownloadTo(context.Background(), "link.mp4", dst); err == nil {
+		t.Fatalf("DownloadTo followed a symlink outside the storage root")
+	}
+	if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
+		t.Fatalf("dst should not be created, stat err = %v", statErr)
+	}
+}
+
+// TestLocalStorageDeleteRejectsEscapingPath 钉住 Delete 的越界拒绝：
+// 多段合并用它清理原段，路径来自 DB，不能删到 basePath 之外。
+func TestLocalStorageDeleteRejectsEscapingPath(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "keep.mp4")
+	if err := os.WriteFile(keep, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": dir})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	if err := st.Delete(context.Background(), "../"+filepath.Base(outside)+"/keep.mp4"); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("Delete escaping path err = %v, want ErrInvalidObjectPath", err)
+	}
+	if _, statErr := os.Stat(keep); statErr != nil {
+		t.Fatalf("file outside basePath must survive, stat err = %v", statErr)
+	}
+}
+
 // TestLocalStorageDownloadToNotFound 源对象不存在时必须映射为 ErrFileNotFound，
 // 且不得留下空的目标文件。
 func TestLocalStorageDownloadToNotFound(t *testing.T) {
