@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -104,4 +105,43 @@ func (r ffmpegRunner) run(ctx context.Context, inputs []string, output string) e
 		return fmt.Errorf("ffmpeg concat: %w: %s", err, stderr.String())
 	}
 	return nil
+}
+
+// ffprobePath 由 ffmpeg 可执行路径派生 ffprobe 路径：ffmpeg 走 PATH（空或裸命令名）
+// 时 ffprobe 也走 PATH；否则取 ffmpeg 同目录下的 ffprobe。Windows 保持 .exe 后缀。
+func ffprobePath(ffmpegPath string) string {
+	dir, name := filepath.Split(ffmpegPath)
+	probe := "ffprobe"
+	if strings.HasSuffix(name, ".exe") {
+		probe = "ffprobe.exe"
+	}
+	if dir == "" {
+		// 空路径或裸命令名：交给 PATH 查找。
+		return probe
+	}
+	return filepath.Join(dir, probe)
+}
+
+// probeMergeDuration 用 ffprobe 读取合并产物的容器时长（秒）。用于给合并后的
+// record_streams.duration 填真实值——录制路径从不赋值 Duration，不能依赖它。
+// 返回错误时调用方退化为段首末时间差，ffprobe 缺失不构成合并失败。
+func probeMergeDuration(ctx context.Context, ffmpegPath, file string) (time.Duration, error) {
+	cmd := exec.CommandContext(ctx, ffprobePath(ffmpegPath),
+		"-v", "error", "-show_entries", "format=duration",
+		"-of", "default=nw=1:nk=1", file)
+	out, err := cmd.Output()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		return 0, fmt.Errorf("ffprobe duration: %w", err)
+	}
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil {
+		return 0, fmt.Errorf("ffprobe duration: 解析 %q 失败: %w", string(out), err)
+	}
+	if seconds <= 0 {
+		return 0, fmt.Errorf("ffprobe duration: 非正时长 %v", seconds)
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
 }

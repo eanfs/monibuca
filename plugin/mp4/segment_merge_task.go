@@ -1,12 +1,15 @@
 package plugin_mp4
 
 import (
+	"context"
 	"sync"
 	"time"
 
 	task "github.com/eanfs/gotask"
 	"gorm.io/gorm"
 	"m7s.live/v5"
+	"m7s.live/v5/pkg/config"
+	"m7s.live/v5/pkg/storage"
 )
 
 // segment_merge_task.go 是录制段合并的调度层：按流去重的队列（task.Work）与
@@ -48,6 +51,10 @@ type SegmentMergeQueue struct {
 	// addTask 可注入入队执行点（测试用）；nil 时走 Work.AddTask。
 	// 测试替换它即可同步观测「是否入队」，无需启动事件循环或等待 goroutine。
 	addTask func(*SegmentMergeTask)
+
+	// storageResolver 可注入存储解析实现（测试用）；nil 时走
+	// plugin.Server.GetStorageForType。生产不需要设置。
+	storageResolver func(storageType string) (storage.Storage, error)
 
 	// inflight 记录正在合并的 streamPath → 占用该槽位的任务指针。
 	// 值是任务指针而非哨兵：释放时用 CompareAndDelete 比对归属，避免「陈旧释放」
@@ -234,11 +241,22 @@ type SegmentMergeTask struct {
 // 用 Go() 而非 Run()：合并包含 S3 段下载、ffmpeg concat 与上传，是分钟级
 // 阻塞操作；Run() 同步跑在队列（Work）的事件循环上，会卡住整个队列。
 // Go() 由 gotask 在独立 goroutine 中启动，并有 panic recover。
+//
+// 合并是尽力而为：失败只记录 Error + 上传告警，绝不返回错误。返回错误会
+// 牵动 gotask 的重试与再次 dispose 语义，而重试并不安全（首段可能已被替换）。
 func (t *SegmentMergeTask) Go() error {
 	// 去重槽位必须在任何退出路径释放（含 panic）；按任务指针比对归属，不会
 	// 误删之后同路径新任务占用的槽位。
 	defer t.queue.release(t)
 
-	// Task 5: 在此调用 mergeAndReplace 执行下载→拼接→上传覆盖→删除余段→改 DB。
+	if err := t.mergeAndReplace(context.Background(), t.segments); err != nil {
+		filePath := ""
+		if len(t.segments) > 0 {
+			filePath = t.segments[0].FilePath
+		}
+		t.Error("segment merge failed", "streamPath", t.streamPath, "segments", len(t.segments), "error", err)
+		m7s.RaiseUploadAlarm(t.queue.pluginDB(), config.AlarmStorageException,
+			"segment merge failed", t.streamPath, filePath, err.Error())
+	}
 	return nil
 }
