@@ -81,6 +81,13 @@ type MP4Plugin struct {
 			MaxWait     time.Duration `default:"10m" desc:"流中断后等待其恢复的最长时间，超时放弃续录并告警；0 表示等到录制 duration 用尽"`
 			Interval    time.Duration `default:"5s" desc:"续录看护的检查间隔"`
 			MaxSegments int           `default:"0" desc:"单个录制最多产生的段数（首段计入），0 表示不限制"`
+			Merge       struct {
+				Enable       bool          `default:"true" desc:"断流续录产生的多段在录制结束后合并为单文件上传"`
+				FFmpegPath   string        `default:"ffmpeg" desc:"ffmpeg 可执行文件路径"`
+				TempDir      string        `desc:"合并临时目录，空则用系统临时目录"`
+				Timeout      time.Duration `default:"30m" desc:"单次合并超时"`
+				KeepSegments bool          `default:"false" desc:"合并成功后是否保留原段对象（排障用）"`
+			} `desc:"多段合并配置"`
 		} `desc:"录制断流自动恢复配置"`
 	} `yaml:"record" desc:"录像配置"`
 
