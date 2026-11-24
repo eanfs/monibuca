@@ -258,7 +258,9 @@ func objectRelPath(path string) (string, error) {
 	}
 	// Win32 会裁掉每个路径段末尾的空格与点，于是 ".. " / ".. ." 这类段在
 	// 词法上并不是 ".."，内核解析时却等同于父目录。按内核的归一化规则复核。
-	for _, comp := range strings.Split(clean, "/") {
+	// 不能按 "/" 直接 Split：filepath.Clean 在 Windows 上会把分隔符输出成 "\"，
+	// 那样整条路径会被当成单个段，中间的 ".. " 就漏检了。
+	for _, comp := range strings.FieldsFunc(clean, func(r rune) bool { return r == '/' || r == '\\' }) {
 		switch trimmed := strings.TrimRight(comp, " ."); trimmed {
 		case "", ".", "..":
 			return "", ErrInvalidObjectPath
@@ -337,7 +339,72 @@ func (s *LocalStorage) Delete(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	return os.Remove(filepath.Join(basePath, relPath))
+	// 与 DownloadTo 同理用 os.Root：删除时若有中间段是符号链接，内核侧
+	// 保证不会把删除操作重定向到 basePath 之外，也避免校验后的 TOCTOU。
+	root, err := os.OpenRoot(basePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to open storage root: %w", err)
+	}
+	defer root.Close()
+	return root.Remove(relPath)
+}
+
+// DeleteFromStorageLevel 按存储级别（1=主存储，2=备用存储）删除对象。
+// 路径校验与 Delete 一致。删除录像的 API 需要区分主/备目录，不能只走
+// selectStoragePath。
+func (s *LocalStorage) DeleteFromStorageLevel(ctx context.Context, path string, storageLevel int) error {
+	if storageLevel == 0 {
+		storageLevel = 1
+	}
+	relPath, err := objectRelPath(path)
+	if err != nil {
+		return err
+	}
+	basePath := s.GetStoragePath(storageLevel)
+	root, err := os.OpenRoot(basePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to open storage root: %w", err)
+	}
+	defer root.Close()
+	return root.Remove(relPath)
+}
+
+// RemoveWithin 删除绝对路径 p，但仅当其落在本存储的主/备目录内。
+// 历史数据可能把绝对路径写入 record_streams.file_path，删除仍须限制在
+// 存储目录内——否则 DB 一旦被污染，这个入口就是任意文件删除。
+// 路径不在任一存储根内时返回 ErrInvalidObjectPath。
+func (s *LocalStorage) RemoveWithin(p string) error {
+	for _, base := range []string{s.config.Path, s.config.BackupPath} {
+		if base == "" {
+			continue
+		}
+		absBase, err := filepath.Abs(base)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(absBase, p)
+		if err != nil || rel == ".." || hasDotDotPrefix(rel) || filepath.IsAbs(rel) {
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		if _, err := objectRelPath(rel); err != nil {
+			continue
+		}
+		root, err := os.OpenRoot(absBase)
+		if err != nil {
+			continue
+		}
+		err = root.Remove(rel)
+		root.Close()
+		return err
+	}
+	return ErrInvalidObjectPath
 }
 
 func (s *LocalStorage) Exists(ctx context.Context, path string) (bool, error) {

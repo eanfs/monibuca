@@ -141,6 +141,66 @@ func TestLocalStorageDeleteRejectsEscapingPath(t *testing.T) {
 	}
 }
 
+// TestLocalStorageRemoveWithinConfinesAbsolutePaths 钉住删除录像 API 的历史
+// 绝对路径分支：只允许删除落在已配置存储目录内的文件，DB 被污染时不能
+// 变成任意文件删除。
+func TestLocalStorageRemoveWithinConfinesAbsolutePaths(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	inside := filepath.Join(dir, "rec", "a.mp4")
+	if err := os.MkdirAll(filepath.Dir(inside), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(outside, "keep.mp4")
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": dir})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+
+	if err := st.RemoveWithin(keep); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("RemoveWithin(outside) err = %v, want ErrInvalidObjectPath", err)
+	}
+	if _, statErr := os.Stat(keep); statErr != nil {
+		t.Fatalf("file outside storage dir must survive, stat err = %v", statErr)
+	}
+	if err := st.RemoveWithin(inside); err != nil {
+		t.Fatalf("RemoveWithin(inside): %v", err)
+	}
+	if _, statErr := os.Stat(inside); !os.IsNotExist(statErr) {
+		t.Fatalf("file inside storage dir should be deleted, stat err = %v", statErr)
+	}
+}
+
+// TestLocalStorageDeleteFromStorageLevel 钉住按存储级别删除：备存储目录的
+// 对象走 level=2 能正确删除，越界路径仍被拒绝。
+func TestLocalStorageDeleteFromStorageLevel(t *testing.T) {
+	dir := t.TempDir()
+	backup := t.TempDir()
+	obj := filepath.Join(backup, "b.mp4")
+	if err := os.WriteFile(obj, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": dir, "backuppath": backup})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	if err := st.DeleteFromStorageLevel(context.Background(), "b.mp4", 2); err != nil {
+		t.Fatalf("DeleteFromStorageLevel(level=2): %v", err)
+	}
+	if _, statErr := os.Stat(obj); !os.IsNotExist(statErr) {
+		t.Fatalf("backup object should be deleted, stat err = %v", statErr)
+	}
+	if err := st.DeleteFromStorageLevel(context.Background(), "../escape.mp4", 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("DeleteFromStorageLevel escaping err = %v, want ErrInvalidObjectPath", err)
+	}
+}
+
 // TestLocalStorageDownloadToNotFound 源对象不存在时必须映射为 ErrFileNotFound，
 // 且不得留下空的目标文件。
 func TestLocalStorageDownloadToNotFound(t *testing.T) {
