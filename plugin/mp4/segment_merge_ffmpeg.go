@@ -1,19 +1,43 @@
 package plugin_mp4
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // mergeRunner 抽象 ffmpeg 调用，便于单测注入。
 type mergeRunner interface {
 	run(ctx context.Context, inputs []string, output string) error
 }
+
+// tailBuffer 只保留最后 n 字节；其余字节照样消费后丢弃，避免子进程因管道写满阻塞。
+// ffmpeg 遇到损坏输入时可能对每个坏帧刷一行错误，无上限的缓冲区会持续膨胀。
+type tailBuffer struct {
+	buf []byte
+	n   int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	if t.n <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= t.n {
+		t.buf = append(t.buf[:0], p[len(p)-t.n:]...)
+		return len(p), nil
+	}
+	if over := len(t.buf) + len(p) - t.n; over > 0 {
+		t.buf = t.buf[over:]
+	}
+	t.buf = append(t.buf, p...)
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string { return string(t.buf) }
 
 // ffmpegRunner 用 ffmpeg concat demuxer 把多段 mp4 以 stream copy 方式合并成单文件。
 // 纯执行层：不负责段收集、下载与上传。
@@ -67,27 +91,17 @@ func (r ffmpegRunner) run(ctx context.Context, inputs []string, output string) e
 		"-f", "concat", "-safe", "0", "-i", listPath,
 		"-c", "copy", "-movflags", "+faststart", output,
 	)
-	var stderr bytes.Buffer
+	var stderr tailBuffer
+	stderr.n = 512
 	cmd.Stderr = &stderr
+	// ctx 取消后 kill 子进程，但残留未读完的管道可能让 Wait 长挂；5s 后强制关闭。
+	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Run(); err != nil {
 		// 取消/超时优先原样向上返回，便于调用方区分超时与 ffmpeg 自身失败。
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		return fmt.Errorf("ffmpeg concat: %w: %s", err, tailString(stderr.String(), 512))
+		return fmt.Errorf("ffmpeg concat: %w: %s", err, stderr.String())
 	}
 	return nil
-}
-
-// tailString 返回 s 的尾部最多 n 字节；超长时从合法 UTF-8 边界截断并加前缀标记。
-func tailString(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	cut := s[len(s)-n:]
-	// 避免从 UTF-8 续字节中间开始。
-	for len(cut) > 0 && cut[0]&0xC0 == 0x80 {
-		cut = cut[1:]
-	}
-	return "..." + cut
 }
