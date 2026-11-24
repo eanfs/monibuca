@@ -1,6 +1,7 @@
 package plugin_mp4
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func TestCollectMergeSegmentsFiltersWindowAndStream(t *testing.T) {
 	insert("cam/b", "b/1.mp4", since.Add(time.Minute), since.Add(2*time.Minute)) // 别的流
 	insert("cam/a", "a/pending.mp4", since.Add(5*time.Minute), time.Time{})      // 未定稿
 
-	segs, err := collectMergeSegments(db, "cam/a", since)
+	segs, err := collectMergeSegments(db, "cam/a", since, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestCollectMergeSegmentsKeepsFirstSegmentStartedBeforeSince(t *testing.T) {
 		}
 	}
 
-	got, err := collectMergeSegments(db, "cam/a", since)
+	got, err := collectMergeSegments(db, "cam/a", since, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +108,7 @@ func TestCollectMergeSegmentsCreatedAtTolerance(t *testing.T) {
 	insert("a/inside.mp4", since.Add(-10*time.Second)) // 容差内，保留
 	insert("a/outside.mp4", since.Add(-2*time.Minute)) // 容差外，排除
 
-	segs, err := collectMergeSegments(db, "cam/a", since)
+	segs, err := collectMergeSegments(db, "cam/a", since, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +132,7 @@ func TestCollectMergeSegmentsIncludesFMP4AndExcludesOtherTypes(t *testing.T) {
 	insert("a/2.m4s", "fmp4", since.Add(3*time.Minute), since.Add(4*time.Minute))
 	insert("a/3.flv", "flv", since.Add(5*time.Minute), since.Add(6*time.Minute))
 
-	segs, err := collectMergeSegments(db, "cam/a", since)
+	segs, err := collectMergeSegments(db, "cam/a", since, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +141,39 @@ func TestCollectMergeSegmentsIncludesFMP4AndExcludesOtherTypes(t *testing.T) {
 	}
 	if segs[0].Type != "mp4" || segs[1].Type != "fmp4" {
 		t.Fatalf("types = %q, %q, want mp4, fmp4", segs[0].Type, segs[1].Type)
+	}
+}
+
+// TestCollectMergeSegmentsRespectsLimit limit>0 时只取 limit+1 行（多取一行供
+// 调用方判断是否超限），limit<=0 不限——防止异常时间窗一次 materialize 上千行。
+func TestCollectMergeSegmentsRespectsLimit(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	since := time.Now().Add(-time.Hour)
+	for i := 0; i < 5; i++ {
+		start := since.Add(time.Duration(i) * time.Minute)
+		if err := db.Create(&m7s.RecordStream{
+			StreamPath: "cam/a", FilePath: fmt.Sprintf("a/%d.mp4", i),
+			StorageType: "s3", Type: "mp4",
+			StartTime: start, EndTime: start.Add(30 * time.Second),
+		}).Error; err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+
+	limited, err := collectMergeSegments(db, "cam/a", since, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(limited) != 3 {
+		t.Fatalf("limited len = %d, want 3 (limit+1)", len(limited))
+	}
+
+	all, err := collectMergeSegments(db, "cam/a", since, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 5 {
+		t.Fatalf("unlimited len = %d, want 5", len(all))
 	}
 }
 

@@ -17,12 +17,19 @@ const segmentLookbackSlack = 30 * time.Second
 // mp4 与 fmp4 都是可合并的 MP4 容器：Type 由 normalizeMP4RecordType 产生，可能是二者之一。
 // 时间窗口用 created_at 而不是 start_time：首段 StartTime 可能略早于 since（开片与登记
 // 合并意图存在竞态），按 start_time 过滤会静默丢掉开场；created_at 用回看容差兜底。
-func collectMergeSegments(db *gorm.DB, streamPath string, since time.Time) ([]m7s.RecordStream, error) {
-	var segs []m7s.RecordStream
-	err := db.Where(
+//
+// limit > 0 时只取 limit+1 行（多取一行供调用方判断是否超限），避免异常时间窗
+// 一次 materialize 上千行；limit <= 0 表示不限制。
+func collectMergeSegments(db *gorm.DB, streamPath string, since time.Time, limit int) ([]m7s.RecordStream, error) {
+	query := db.Where(
 		"stream_path = ? AND type IN ? AND created_at >= ? AND end_time IS NOT NULL",
 		streamPath, []string{"mp4", "fmp4"}, since.Add(-segmentLookbackSlack),
-	).Order("start_time ASC").Find(&segs).Error
+	).Order("start_time ASC")
+	if limit > 0 {
+		query = query.Limit(limit + 1)
+	}
+	var segs []m7s.RecordStream
+	err := query.Find(&segs).Error
 	return segs, err
 }
 

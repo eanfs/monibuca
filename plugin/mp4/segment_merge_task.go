@@ -41,7 +41,8 @@ type SegmentMergeQueue struct {
 	runner mergeRunner
 
 	// collect 可注入段收集实现（测试用）；nil 时使用包级 collectMergeSegments。
-	collect func(db *gorm.DB, streamPath string, since time.Time) ([]m7s.RecordStream, error)
+	// limit 由队列按 segmentLimit() 传入，实现应只取 limit+1 行（0 表示不限）。
+	collect func(db *gorm.DB, streamPath string, since time.Time, limit int) ([]m7s.RecordStream, error)
 
 	// addTask 可注入入队执行点（测试用）；nil 时走 Work.AddTask。
 	// 测试替换它即可同步观测「是否入队」，无需启动事件循环或等待 goroutine。
@@ -100,13 +101,16 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		}
 		collect = collectMergeSegments
 	}
-	segs, err := collect(db, req.streamPath, req.since)
+	limit := q.segmentLimit()
+	segs, err := collect(db, req.streamPath, req.since, limit)
 	if err != nil {
 		q.Warn("segment merge: collect segments failed",
 			"streamPath", req.streamPath, "since", req.since, "error", err)
 		return
 	}
-	if limit := q.segmentLimit(); len(segs) > limit {
+	// 第二道防线：collect 应只返回 limit+1 行（含注入实现），这里仍按实际
+	// 长度判断，防止自定义 collect 无视 limit 传入超大切片。
+	if len(segs) > limit {
 		q.Warn("segment merge skipped: too many segments",
 			"streamPath", req.streamPath, "segments", len(segs), "limit", limit)
 		return
@@ -124,42 +128,56 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		return
 	}
 
-	q.Info("segment merge queued",
-		"streamPath", req.streamPath, "segments", len(segs), "since", req.since)
-	q.add(&SegmentMergeTask{
+	if !q.add(&SegmentMergeTask{
 		queue:      q,
 		streamPath: req.streamPath,
 		since:      req.since,
 		segments:   segs,
-	})
+	}) {
+		return
+	}
+	// 只在队列真正接纳后记录，避免队列未运行时同一次请求同时出现「queued」与
+	// 「not registered/rejected」两条矛盾日志。
+	q.Info("segment merge queued",
+		"streamPath", req.streamPath, "segments", len(segs), "since", req.since)
 }
 
 // add 是入队的唯一执行点：生产走 Work.AddTask，测试可替换为同步记录器。
-func (q *SegmentMergeQueue) add(t *SegmentMergeTask) {
+// 返回任务是否真的被队列接纳；只有接纳后才算「已入队」（日志与槽位归属一致）。
+func (q *SegmentMergeQueue) add(t *SegmentMergeTask) bool {
+	// 槽位释放挂到 OnDispose，且必须在 AddTask 之前注册：dispose 监听器与
+	// afterStartListeners 同为 append-only 切片，任务启动后再注册既可能永远
+	// 不被消费，也与会事件循环 goroutine 读切片构成数据竞争。
+	//
+	// OnDispose 覆盖「任务被接纳但从未真正跑 Go」（例如父 Job 在事件循环处理
+	// 该子任务前停止）的情况；正常路径由 Go 的 defer 提前释放，sync.Map.Delete
+	// 幂等，两条路径重复触发无害。
+	t.OnDispose(func() { q.release(t.streamPath) })
+
 	if q.addTask != nil {
 		q.addTask(t)
-		return
+		return true
 	}
-	// 队列未运行（尚未 STARTED 或已进入 DISPOSING）时 AddTask 会被拒绝且任务
-	// 永远不会执行，Go 里的 release 也就不会发生——必须回收槽位，否则该
-	// streamPath 永久残留、再也无法入队。
-	//
-	// 这里留两道闸：先用 GetState 挡掉明显未启动/正在停止的队列（省一次
-	// AddTask；且零值 task.Work 的 Context 为 nil，AddTask 会 panic，不能用
-	// IsStopped 判断）；AddTask 返回后再用 AddTaskRejected 兜底——它能区分
-	// 「已接纳但父 Job 正在收尾」与「真的被同步拒绝」，覆盖 GetState 检查与
-	// AddTask 之间队列刚好停止的窄窗口。
-	if st := q.GetState(); st < task.TASK_STATE_STARTED || st >= task.TASK_STATE_DISPOSING {
+	// 零值/未注册的 Work（Context 为 nil）上 AddTask 会 panic：这种形态只应
+	// 出现在测试，直接回收槽位。已停止但注册过的队列交给 AddTaskRejected 识别。
+	// 不读 Task.state —— 它由事件循环 goroutine 无锁写入，跨 goroutine 读会
+	// 触发 -race（见 plugin.go 中 AddTaskRejected 的说明）。
+	if q.Work.Context == nil {
 		q.release(t.streamPath)
-		q.Warn("segment merge queue not running, drop request",
-			"streamPath", t.streamPath, "state", st)
-		return
+		q.Warn("segment merge queue not registered", "streamPath", t.streamPath)
+		return false
 	}
+	// AddTask 返回 *task.Task 而不返回 error；被同步拒绝（父 Job 已停止/键冲突/
+	// 通道满）时任务永远不会执行，Go 里的 defer release 也不会发生。AddTaskRejected
+	// 只依赖 context 状态与子任务表成员关系，能区分「已接纳但父 Job 正在收尾」与
+	// 「真的被拒」，在这里兜底回收槽位。
 	child := q.Work.AddTask(t)
 	if rejected, reason := m7s.AddTaskRejected(&q.Work, child); rejected {
 		q.release(t.streamPath)
 		q.Warn("segment merge rejected by queue", "streamPath", t.streamPath, "reason", reason)
+		return false
 	}
+	return true
 }
 
 // segmentLimit 返回单次合并允许的最大段数：配置的 MaxSegments（>0）与硬上限
