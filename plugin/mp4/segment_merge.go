@@ -117,6 +117,11 @@ const (
 // 只需补 DB 与删段。
 const mergeMarkerSuffix = ".merge.json"
 
+// markerPathFor 返回首段对应的合并标记路径（与首段同存储、同 StorageLevel）。
+// 标记路径在合并执行与「重登记超限」的日志提示里共用，必须放在生产文件：只写在
+// _test.go 里会让非测试构建（go build ./...）因未定义而断裂。
+func markerPathFor(filePath string) string { return filePath + mergeMarkerSuffix }
+
 // mergeMarkerSegment 是标记里记录的单个段身份（顺序与合并顺序一致，首元素是首段）。
 // 收敛时必须逐段核对：若上次收敛失败后同一窗口又冒出新段，新段并未被合并进首段，
 // 绝不能连同旧段一起删除（数据销毁）。

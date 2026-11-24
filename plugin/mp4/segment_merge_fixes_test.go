@@ -349,10 +349,11 @@ func TestMergeTaskRequeuesWhenDBNotCommitted(t *testing.T) {
 		t.Fatalf("re-queued deadline = %v, want in the future", e.deadline)
 	}
 
-	// DB 恢复：下一轮 tick 按同一窗口重新入队，再执行时收敛。
+	// DB 恢复：退避到期后下一轮 tick 按同一窗口重新入队，再执行时收敛。
+	// （重登记带 1 分钟 retryAfter，退避未到的 tick 只会保留条目。）
 	failUpdate.Store(false)
 	var reqs []mergeRequest
-	p.tickPendingMerges(time.Now(), collectMergeSegments, func(req mergeRequest) {
+	p.tickPendingMerges(time.Now().Add(mergeRequeueBackoff+time.Second), collectMergeSegments, func(req mergeRequest) {
 		reqs = append(reqs, req)
 	})
 	if len(reqs) != 1 {
@@ -513,8 +514,9 @@ func TestMergeRequeueIsBounded(t *testing.T) {
 	}
 	task.Logger = slog.New(capture)
 
-	// retried = 0,1,2：仍会重登记，计数 +1，窗口原样带回。
+	// retried = 0,1,2：仍会重登记，计数 +1，窗口原样带回，且带 1 分钟退避。
 	for i := 0; i < maxMergeRequeueAttempts; i++ {
+		before := time.Now()
 		task.retried = i
 		task.requeueNotCommittedMerge()
 		entries := p.pendingMerges.snapshot()
@@ -524,6 +526,9 @@ func TestMergeRequeueIsBounded(t *testing.T) {
 		e := entries[0]
 		if e.retried != i+1 || e.expected != 2 || !e.since.Equal(task.since) || !e.until.Equal(task.until) {
 			t.Fatalf("attempt %d: entry = %+v, want retried=%d with the same window", i, e, i+1)
+		}
+		if e.retryAfter.Before(before.Add(mergeRequeueBackoff)) {
+			t.Fatalf("attempt %d: retryAfter = %v, want >= %v (now + %v)", i, e.retryAfter, before.Add(mergeRequeueBackoff), mergeRequeueBackoff)
 		}
 		// 模拟 Tick 取走条目后再失败，避免同窗口多条并存干扰计数。
 		if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
@@ -546,6 +551,48 @@ func TestMergeRequeueIsBounded(t *testing.T) {
 	}
 	if got, ok := attrString(rec, "markerPath"); !ok || got != markerPathFor(first.FilePath) {
 		t.Fatalf("Error log markerPath = %q, want %q", got, markerPathFor(first.FilePath))
+	}
+}
+
+// TestPendingMergeRequeueBackoff 钉住验收补丁：重登记后的条目在 retryAfter 之前
+// 不被 Tick 处理（保留、不消耗计数、不收集、不入队），到期后才正常入队。
+//
+// 删掉 tick 里的 retryAfter 判断 → 第一次 Tick 就入队，本用例变红。
+func TestPendingMergeRequeueBackoff(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	now := time.Now()
+	p.pendingMerges.put(pendingMerge{
+		streamPath: "cam/obj", since: now.Add(-time.Hour), until: now.Add(-time.Minute),
+		expected: 2, retried: 1,
+		retryAfter: now.Add(mergeRequeueBackoff),
+		deadline:   now.Add(10 * time.Minute),
+	})
+	collect := func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
+		return emptySegments(2), nil
+	}
+	var reqs []mergeRequest
+	enqueue := func(r mergeRequest) { reqs = append(reqs, r) }
+
+	// 退避未到：条目保留且计数不变，不产生任何入队。
+	p.tickPendingMerges(now, collect, enqueue)
+	if len(reqs) != 0 {
+		t.Fatalf("enqueued %d requests before retryAfter, want 0", len(reqs))
+	}
+	e := assertPendingMerge(t, p)
+	if e.retried != 1 {
+		t.Fatalf("retried changed to %d during backoff, want 1 (backoff must not consume attempts)", e.retried)
+	}
+
+	// 退避到期（仍在 deadline 内）：正常入队并删除条目。
+	p.tickPendingMerges(now.Add(mergeRequeueBackoff+time.Second), collect, enqueue)
+	if len(reqs) != 1 {
+		t.Fatalf("enqueued %d requests after retryAfter, want 1", len(reqs))
+	}
+	if reqs[0].retried != 1 || reqs[0].expected != 2 {
+		t.Fatalf("enqueued request = %+v, want retried=1 expected=2", reqs[0])
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("pending entries after enqueue = %d, want 0", n)
 	}
 }
 

@@ -360,18 +360,26 @@ func TestRegisterResumeIntentCutoffExcludesNewSegments(t *testing.T) {
 	p.registerResumeIntentWithCutoff("live/a", config.Record{FilePath: ".", Duration: time.Minute}, cutoff)
 
 	e := assertPendingMerge(t, p)
-	if !e.until.Equal(cutoff) {
-		t.Fatalf("pending until = %v, want the cutoff %v captured before the new recording", e.until, cutoff)
+	// cutoff 回退 1 秒保护边距：created_at 可能只到秒级，同秒写入的新段必须排除。
+	if want := cutoff.Add(-time.Second); !e.until.Equal(want) {
+		t.Fatalf("pending until = %v, want the cutoff minus 1s (%v)", e.until, want)
 	}
 
-	// 新录制在 cutoff 之后开片并定稿一段（created_at 严格晚于 cutoff）。
+	// 新录制在 cutoff 之后开片并定稿一段；另造一段与 cutoff 同秒（边界）的段，
+	// 两者都必须被旧窗口排除。
+	sameSecond := m7s.RecordStream{
+		StreamPath: "live/a", FilePath: "live/a-boundary.mp4", StorageType: "fake", Type: mergeRecordType,
+		StartTime: cutoff, EndTime: cutoff.Add(30 * time.Second), CreatedAt: cutoff,
+	}
 	newSeg := m7s.RecordStream{
 		StreamPath: "live/a", FilePath: "live/a-new.mp4", StorageType: "fake", Type: mergeRecordType,
 		StartTime: cutoff.Add(time.Second), EndTime: cutoff.Add(30 * time.Second),
 		CreatedAt: cutoff.Add(time.Second),
 	}
-	if err := db.Create(&newSeg).Error; err != nil {
-		t.Fatalf("insert new-session segment: %v", err)
+	for _, seg := range []*m7s.RecordStream{&sameSecond, &newSeg} {
+		if err := db.Create(seg).Error; err != nil {
+			t.Fatalf("insert new-session segment: %v", err)
+		}
 	}
 
 	segs, err := collectMergeSegments(db, "live/a", e.since, e.until, 0)
@@ -379,15 +387,41 @@ func TestRegisterResumeIntentCutoffExcludesNewSegments(t *testing.T) {
 		t.Fatalf("collect with cutoff: %v", err)
 	}
 	if len(segs) != 0 {
-		t.Fatalf("window [%v, %v] collected %d segments, want 0 (new session must be excluded)", e.since, e.until, len(segs))
+		t.Fatalf("window [%v, %v] collected %d segments, want 0 (same-second and later new-session segments must be excluded)", e.since, e.until, len(segs))
 	}
-	// 对照：无上界时能看到该段，证明上面的 0 来自 cutoff 过滤而非数据没写进去。
+	// 对照：无上界时能看到两段，证明上面的 0 来自 cutoff 过滤而非数据没写进去。
 	all, err := collectMergeSegments(db, "live/a", e.since, time.Time{}, 0)
 	if err != nil {
 		t.Fatalf("collect without until: %v", err)
 	}
-	if len(all) != 1 || all[0].ID != newSeg.ID {
-		t.Fatalf("segments without upper bound = %+v, want the new session segment", all)
+	if len(all) != 2 {
+		t.Fatalf("segments without upper bound = %+v, want the two new-session segments", all)
+	}
+}
+
+// TestTrackPendingMergeUntilClampsToSince 钉住验收补丁：显式 until 早于本场起点时
+// clamp 到 since（空窗口，跳过本场合并、数据完整保留），不得前移到 now——那会把新
+// 会话的段重新收进来。零值 until（意图结束点）仍按既有语义取登记时刻。
+//
+// 把 clamp 改回 `until = now` → 第一条断言变红。
+func TestTrackPendingMergeUntilClampsToSince(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	since := time.Now().Add(-time.Hour)
+	it := newTestResumeIntent("live/a", since, 2)
+
+	before := time.Now()
+	p.trackPendingMergeUntil(it, since.Add(-time.Minute))
+	e := assertPendingMerge(t, p)
+	if !e.until.Equal(since) {
+		t.Fatalf("until = %v, want clamp to since %v (empty window), got now=%v", e.until, since, before)
+	}
+
+	// 零值 until：仍取登记时刻（不 clamp，也不报错）。
+	p.pendingMerges = pendingMergeStore{}
+	p.trackPendingMergeUntil(it, time.Time{})
+	e2 := assertPendingMerge(t, p)
+	if !e2.until.After(since) || e2.until.Before(before) {
+		t.Fatalf("zero until = %v, want the registration time (>= %v)", e2.until, before)
 	}
 }
 

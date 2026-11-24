@@ -46,6 +46,10 @@ type pendingMerge struct {
 	// 仅 requeueNotCommittedMerge 会增加）。达到 maxMergeRequeueAttempts 后不再
 	// 重登记，避免标记损坏/DB 长期故障时无限重试。
 	retried int
+	// retryAfter 是重登记后的退避到期时刻（零值=无退避）：Tick 在到期前保留条目，
+	// 不收集也不入队。若没有退避，3 次预算会在约 3 个 Tick（~15s）内烧完，
+	// 持续十几秒以上的写侧故障（磁盘满/写锁）就会被永久放弃。
+	retryAfter time.Time
 	// deadline 超过则放弃等待（或按已有段合并），避免条目永久驻留。
 	deadline time.Time
 	// lastCount 是上一轮收集到的段数，仅在段数变化时记一条 Debug。
@@ -167,7 +171,8 @@ func (p *MP4Plugin) trackPendingMerge(it *resumeIntent) {
 //
 // until 用于「新录制已开始」的场景（/mp4/api/start 覆盖旧意图）：上界必须是
 // 新录制启动之前的时刻，否则旧条目会把新会话已定稿的段一并收集、拼进旧文件并
-// 删除它们的行与对象。零值回落到登记时刻（现有行为）。
+// 删除它们的行与对象。零值表示「意图结束点」登记（调用方没有新会话要隔离），
+// 上界取登记时刻，与 trackPendingMerge 的既有语义一致。
 func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 	if it == nil {
 		return
@@ -190,12 +195,19 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 	now := time.Now()
 	if until.IsZero() {
 		until = now
-	} else if until.Before(it.since) {
-		// 上界早于本场起点只会得到空窗口（条目到期后静默放弃）；回落到登记时刻，
-		// 与无 cutoff 时行为一致。
-		p.Debug("segment merge: cutoff before recording start, using now",
-			"streamPath", it.streamPath, "since", it.since, "cutoff", until)
-		until = now
+	} else {
+		// created_at 列可能只到秒级：cutoff 与新会话首段落在同一秒时，
+		// created_at <= cutoff 会把新段收进旧窗口。回退 1 秒作为保护边距：
+		// 宁可漏掉旧会话最后 1 秒内写入的段（只是少合一段，数据不丢），
+		// 也不能收进新会话的段。
+		until = until.Add(-time.Second)
+		if until.Before(it.since) {
+			// 上界早于本场起点：clamp 到 since，得到空窗口（该场跳过合并，
+			// 数据完整保留）。绝不能前移到 now——那会把新会话的段重新收进来。
+			p.Debug("segment merge: cutoff before recording start, using an empty window",
+				"streamPath", it.streamPath, "since", it.since, "cutoff", until)
+			until = it.since
+		}
 	}
 	dropped := p.pendingMerges.put(pendingMerge{
 		streamPath: it.streamPath,
@@ -220,9 +232,10 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 // 保证合并在时间上连续；并发由队列的 streamPath 去重兜底）。每个条目独立判定，
 // 一个条目删除/入队不影响同流的其它条目。
 //
-// deadline 是每个条目的绝对上限，判断放在最前面：到期即按策略入队或放弃并删除，
-// 不受「录制仍活跃」或 collect 出错影响——否则该流长期活跃 / DB 持续故障时条目
-// 永不过期。未到期时：
+// deadline 是每个条目的绝对上限，判断紧跟退避判断之后：到期即按策略入队或放弃并
+// 删除，不受「录制仍活跃」或 collect 出错影响——否则该流长期活跃 / DB 持续故障时
+// 条目永不过期。retryAfter 是重登记后的退避时刻（见 pendingMerge），到期前条目
+// 保留但不处理，也不消耗重登记次数。未到期时：
 //   - 仍有活跃录制 → 保留（trailer/上传期间 Records 已过滤 disposing）；
 //   - 收集段（limit 与队列段数上限同语义，队列未注册时为 0）；
 //   - 段数 >= 2 且达到期望 → 入队；
@@ -254,6 +267,12 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 	})
 	limit := p.pendingMergeLimit()
 	for _, e := range entries {
+		// 重登记后的退避窗口：保留条目，不消耗次数、不 collect、不入队。
+		// 有效期 ≈ mergeRequeueBackoff × maxMergeRequeueAttempts，给持续十几秒
+		// 以上的写侧故障（磁盘满/写锁）留出恢复时间。
+		if !e.retryAfter.IsZero() && now.Before(e.retryAfter) {
+			continue
+		}
 		expired := !now.Before(e.deadline)
 		if !expired && p.hasActiveRecording(e.streamPath) {
 			continue
@@ -346,14 +365,20 @@ func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(
 // 重复失败并占用合并名额，必须人工核对标记文件与 DB。
 const maxMergeRequeueAttempts = 3
 
+// mergeRequeueBackoff 是两次「DB 未提交」重登记之间的最小间隔。上限 3 次配合
+// 1 分钟退避，有效重试窗口约 3 分钟；没有退避时 3 次预算约 15s（3 个看护 Tick）
+// 就会烧完，短暂的写侧故障也会被永久放弃。
+const mergeRequeueBackoff = time.Minute
+
 // requeueNotCommittedMerge 在「首段已被替换/上传成功但 DB 事务未提交」时，把
 // 同一 [since, until] 与 expected 重新放回待合并表，由看护 Tick 重试收敛。
 //
 // 收敛依据是首段旁的标记文件：首段当前大小与标记的 original_size 不同即说明替换
 // 已完成，重试只补 DB 与删段，不会重复拼接。deadline 取 SettleTimeout（最小 1m），
 // 超时后条目按常规策略放弃，不会永久驻留。重登记最多 maxMergeRequeueAttempts 次
-// （retried 随条目一起传递），超限记 Error 并给出标记路径，交给人工处置。
-// plugin 为空（单测直接构造的任务）时跳过重登记。
+// （retried 随条目一起传递），每次间隔 mergeRequeueBackoff（retryAfter），
+// 超限记 Error 并给出标记路径，交给人工处置。plugin 为空（单测直接构造的任务）
+// 时跳过重登记。
 func (t *SegmentMergeTask) requeueNotCommittedMerge() {
 	if t.queue == nil || t.queue.plugin == nil {
 		return
@@ -379,6 +404,7 @@ func (t *SegmentMergeTask) requeueNotCommittedMerge() {
 		until:      t.until,
 		expected:   t.expected,
 		retried:    t.retried + 1,
+		retryAfter: time.Now().Add(mergeRequeueBackoff),
 		deadline:   deadline,
 	})
 	if dropped != nil {

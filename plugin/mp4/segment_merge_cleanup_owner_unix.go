@@ -14,8 +14,8 @@ import (
 func mergeTempDirOwnedByCurrentUser(info os.FileInfo) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		// 取不到平台 stat 时不阻塞清理：名称与时间判据仍然成立。
-		return true
+		// 取不到平台 stat 时 fail-closed：无法证明归属就不删。
+		return false
 	}
 	return int(st.Uid) == os.Getuid()
 }

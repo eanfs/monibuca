@@ -208,8 +208,6 @@ func countExactCalls(calls []string, call string) int {
 	return n
 }
 
-func markerPathFor(filePath string) string { return filePath + mergeMarkerSuffix }
-
 // putMarker 在 fake 对象存储里预置一个合并标记。
 func putMarker(t *testing.T, backend *fakeMergeBackend, filePath string, marker segmentMergeMarker) {
 	t.Helper()
