@@ -18,10 +18,11 @@ import (
 )
 
 // segmentLookbackSlack 是段收集时间下界的回看容差。录制开片时就会写入
-// record_streams（CreatedAt = 开片墙钟），而 since 在创建录制任务时捕获，
-// 两者可能因 goroutine 调度相差几毫秒，因此回看 30s 兜底，避免首段被丢弃。
-// 30s 远小于同路流两次录制之间的间隔，不会混入上一场的段。
-const segmentLookbackSlack = 30 * time.Second
+// record_streams（CreatedAt = 开片墙钟），而 since 在创建录制任务时捕获；两者
+// 的先后由 recorder 子任务开片与意图登记的调度决定，首段 created_at 恒 ≥ since，
+// 2s 只吸收时钟粒度与极端调度抖动。不能放宽到 30s：那会让窗口跨过上一场会话的
+// 尾部段（或同流另一路录制），把它们拼进本场合集并删除。
+const segmentLookbackSlack = 2 * time.Second
 
 // mergeRecordType 是唯一可合并的录像类型：progressive mp4。
 //
@@ -31,6 +32,11 @@ const segmentLookbackSlack = 30 * time.Second
 // end_time 只在本地 trailer 重写、对象上传、延迟 DB 写入全部完成后才落库，
 // 因此 end_time IS NOT NULL 就是可靠的定稿信号。
 const mergeRecordType = "mp4"
+
+// errMergeNotCommitted 表示「首段已被本次合并替换（本地 rename / 对象上传成功），
+// 但 DB 事务未完成」。标记文件仍在，用同一窗口重试只会走收敛路径（补 DB、删余段），
+// 不会重复拼接；调用方据此把请求重登记到待合并表，其余错误不重试。
+var errMergeNotCommitted = errors.New("segment merge: first segment replaced but DB not committed")
 
 // collectMergeSegments 返回 [since, until] 窗口内、指定流、已定稿的 progressive
 // mp4 段，按开始时间升序。
@@ -190,6 +196,8 @@ func (q *SegmentMergeQueue) pluginDB() *gorm.DB {
 
 // mergeAndReplace 执行「下载 → ffmpeg 拼接 → 上传覆盖首段 → DB 事务 → 删除其余段对象」。
 //
+// ctx 的取消与超时由调用方（Go，按 Merge.Timeout）约束；本函数不再自行套超时。
+//
 // 安全边界（本任务最重要的约束）：在合并产物成功替换首段之前，绝不触碰任何原段
 // 对象。DB 事务先于删除对象：DB 失败时其余原对象仍在，只是首段已被合并内容替换
 // （行上的 end_time/duration 暂时陈旧，但不会指向不存在的文件）；反过来先删对象
@@ -209,11 +217,6 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		return fmt.Errorf("segment merge: database not configured")
 	}
 	cfg := t.queue.settings()
-	if cfg.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
-		defer cancel()
-	}
 
 	// 复核段集合前提（M7）：排序副本 + 与 Enqueue 同一套 shouldMerge 判据。
 	// 触发方或注入的 collect 若给出乱序/重复/混类型的段，这里直接拒绝，
@@ -327,8 +330,11 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		// 它供补传，此时跳过 RemoveAll（宁可见地泄漏磁盘，也不删掉后端保留的副本）。
 		defer func() {
 			if keepTemp {
-				t.Warn("segment merge: keeping temp dir after upload failure",
-					"dir", tempDir)
+				// 上传失败但后端已接管产物：有意保留临时目录供补传。这是可见的
+				// 磁盘泄漏，必须用 Error 让巡检发现；注册队列时的一次性清理会
+				// 回收超过 24h 的 m7s-merge-* 残留。
+				t.Error("segment merge: keeping temp dir after upload failure",
+					"tempDir", tempDir, "streamPath", t.streamPath)
 				return
 			}
 			// 只删除本任务创建的目录，绝不触碰 s3 的 s3writer_*.tmp 等既有残留。
@@ -376,8 +382,8 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 	firstReplaced = true
 
 	if err := t.applyMergeResult(ctx, cfg, segs[0], segs[1:], storages[1:], segs[len(segs)-1].EndTime, duration); err != nil {
-		// 首段已替换、DB 未提交：保留标记，下次合并据此收敛。
-		return err
+		// 首段已替换、DB 未提交：保留标记，下次合并据此收敛；该错误可安全重登记。
+		return fmt.Errorf("%w: %v", errMergeNotCommitted, err)
 	}
 	if err := t.removeMergeMarker(ctx, storages[0], first, false); err != nil {
 		return err
@@ -416,8 +422,8 @@ func (t *SegmentMergeTask) convergeMerge(ctx context.Context, cfg mergeSettings,
 		"currentSize", currentSize, "matchedSegments", len(toDelete),
 		"untouchedSegments", len(segs)-1-len(toDelete))
 	if err := t.applyMergeResult(ctx, cfg, segs[0], toDelete, deleteStorages, last.EndTime, duration); err != nil {
-		// 保留标记：DB 仍是陈旧状态，下次合并继续收敛。
-		return err
+		// 保留标记：DB 仍是陈旧状态，下次合并继续收敛（同样可安全重登记）。
+		return fmt.Errorf("%w: %v", errMergeNotCommitted, err)
 	}
 	if err := t.removeMergeMarker(ctx, storages[0], segs[0], false); err != nil {
 		return err

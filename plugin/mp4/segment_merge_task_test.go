@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -407,15 +408,17 @@ func TestMergeQueueRealWorkReleasesSlotOnDispose(t *testing.T) {
 	}
 	disposed := make(chan struct{}, 1)
 	q.Work.OnDescendantsDispose(func(task.ITask) { disposed <- struct{}{} })
-	calls := 0
+	// calls 是原子量：collect 会被 Enqueue（测试 goroutine）与执行前复核（任务
+	// 自己的 goroutine）各调用一次。
+	var calls atomic.Int32
 	q.collect = func(_ *gorm.DB, _ string, _ time.Time, _ time.Time, _ int) ([]m7s.RecordStream, error) {
-		calls++
+		calls.Add(1)
 		return mergeableTestSegments(), nil
 	}
 
 	q.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now()})
-	if calls != 1 {
-		t.Fatalf("collect calls = %d, want 1 (队列已启动，任务必须被接纳)", calls)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("collect calls = %d, want 1 (队列已启动，任务必须被接纳)", got)
 	}
 	select {
 	case <-disposed:

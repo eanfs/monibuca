@@ -2,6 +2,7 @@ package plugin_mp4
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -32,13 +33,24 @@ type mergeRequest struct {
 	// 由延迟闭包以 INSERT 补写时 created_at 是补写时刻而非开片时刻，可能晚于
 	// until，使该段被自己的窗口排除（仅此路径）。
 	until time.Time
+	// expected 是本次录制意图应产生的段数（0=未知）。窗口内实际段数超过它，说明
+	// 收进了不属于本次意图的段（显式 fragment 分片链、上一场会话、同流并发的另一
+	// 路录制），此时合并会拼接并删除用户没打算合并的文件。
+	expected int
 }
 
 // maxMergeSegmentCount 是单次合并的硬上限（段数）。异常情况下一次合并可能
 // 拉起几十次对象下载与一次超长 ffmpeg，必须在入队前拒绝。
 const maxMergeSegmentCount = 64
 
-// SegmentMergeQueue 是按 streamPath 去重的 task.Work 队列。
+// segmentCollector 是段收集函数的签名，供生产实现与测试注入共用。
+type segmentCollector func(db *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error)
+
+// SegmentMergeQueue 是 task.Work 队列。
+//
+// 队列本身不是串行执行器：gotask 为每个子任务各自起 goroutine。全局并发由 sem
+// 限制（按 Merge.MaxConcurrent 建，默认 1 = 全局串行），同一 streamPath 的去重
+// 由 inflight 叠加保证。
 //
 // plugin 提供 DB 与日志上下文，runner 是 ffmpeg 执行器；二者在队列注册时注入。
 // 去重槽位（inflight）在入队前占用，由任务 Go 退出时的 defer（提前释放）与
@@ -50,10 +62,15 @@ type SegmentMergeQueue struct {
 	plugin *MP4Plugin
 	runner mergeRunner
 
+	// sem 是全局合并名额。容量在注册队列时按 max(1, Merge.MaxConcurrent) 确定，
+	// 默认 1：多路同时下载/拼接/上传会重现 finalize storm 的 IO 形态。nil 只出现
+	// 在单测直接构造的队列上（未走注册），按不限并发处理。
+	sem chan struct{}
+
 	// collect 可注入段收集实现（测试用）；nil 时使用包级 collectMergeSegments。
 	// until 为零表示无上界；limit 由队列按 segmentLimit() 传入，实现应只取
 	// limit+1 行（0 表示不限）。
-	collect func(db *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error)
+	collect segmentCollector
 
 	// addTask 可注入入队执行点（测试用）；nil 时走 Work.AddTask。
 	// 测试替换它即可同步观测「是否入队」，无需启动事件循环或等待 goroutine。
@@ -79,9 +96,12 @@ type SegmentMergeQueue struct {
 // 失败语义：
 //   - collect 出错：记 Warn、不入队，也不占用去重槽位（下次请求可正常重试）；
 //   - 段数超过上限：记 Warn 并跳过（防止异常数据拉起几十次下载/超长 ffmpeg）；
+//   - 段数超过本次意图的 expected：记 Warn 并跳过（分片链/上一场会话/同流另一路
+//     录制，不得拼接并删除它们）；
 //   - shouldMerge 为假（段不足/存储类型不一致等）：属于正常情况，Debug 级别，
 //     不入队，同样不占用槽位；
-//   - 同一 streamPath 已在合并中：有意丢弃（同流串行），Warn 级可见。
+//   - 同一 streamPath 已在合并中：本次丢弃（同流串行），Warn 级可见；触发层的
+//     待合并条目会保留到下一轮 Tick 重试。
 //
 // 只有真正入队后才持有去重槽位；槽位值是该任务指针，由其 Go 退出的 defer
 // 与 OnDispose 兜底释放（按指针比对归属）。
@@ -91,33 +111,27 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		return
 	}
 	if req.since.IsZero() {
-		// 零值 since 会让 created_at >= since-30s 退化成查全表（几乎匹配所有历史段）。
+		// 零值 since 会让 created_at >= since-2s 退化成查全表（几乎匹配所有历史段）。
 		q.Warn("segment merge skipped: recording start time is zero", "streamPath", req.streamPath)
 		return
 	}
 	if _, ok := q.inflight.Load(req.streamPath); ok {
 		// 已知限制（有意保留）：去重键只用 streamPath，不用 streamPath+since 复合键。
-		// 同一路流必须串行合并，否则两条 ffmpeg 会并发读写同一批对象；代价是合并
-		// 窗口内到来的第二个录制意图会被丢弃，需等下一次意图结束才有机会合并。
+		// 同一路流必须串行合并，否则两条 ffmpeg 会并发读写同一批对象。触发层的
+		// 待合并表在同一 streamPath 下允许多场条目并存：本次被丢弃后条目仍在，
+		// 合并结束（槽位释放）后的下一轮 Tick 会重新入队。
 		// 线上默认看不到 Debug，这种情况必须可见，故用 Warn。
 		q.Warn("segment merge dropped: same stream already merging",
 			"streamPath", req.streamPath, "since", req.since)
 		return
 	}
 
-	var db *gorm.DB
-	if q.plugin != nil {
-		db = q.plugin.DB
-	}
-	collect := q.collect
-	if collect == nil {
-		if db == nil {
-			// 未配置数据库时无法收集段（gorm 对 nil DB 会 panic）。合并依赖
-			// record_streams，这是配置前提；显式告警而不是静默失败。
-			q.Warn("segment merge skipped: database not configured", "streamPath", req.streamPath)
-			return
-		}
-		collect = collectMergeSegments
+	collect, db, ok := q.segmentSource()
+	if !ok {
+		// 既没有注入的 collect 也没有数据库（gorm 对 nil DB 会 panic）。合并依赖
+		// record_streams，这是配置前提；显式告警而不是静默失败。
+		q.Warn("segment merge skipped: database not configured", "streamPath", req.streamPath)
+		return
 	}
 	limit := q.segmentLimit()
 	segs, err := collect(db, req.streamPath, req.since, req.until, limit)
@@ -133,6 +147,14 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 			"streamPath", req.streamPath, "segments", len(segs), "limit", limit)
 		return
 	}
+	// 段数超出本次录制意图的期望：窗口里混进了显式 fragment 分片链产生的段、
+	// 上一场会话的段，或同流并发的另一路录制。合并会拼接并删除它们，因此宁可
+	// 放弃（用户显式配置的分片必须原样保留）。不入队、不占槽位。
+	if req.expected > 0 && len(segs) > req.expected {
+		q.Warn("segment merge skipped: segments exceed recording intent — fragment chain or foreign session",
+			"streamPath", req.streamPath, "segments", len(segs), "expected", req.expected)
+		return
+	}
 	if !shouldMerge(segs) {
 		q.Debug("segment merge skipped: insufficient or inconsistent segments",
 			"streamPath", req.streamPath, "segments", len(segs))
@@ -146,7 +168,9 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		streamPath: req.streamPath,
 		since:      req.since,
 		until:      req.until,
+		expected:   req.expected,
 		segments:   segs,
+		done:       make(chan struct{}),
 	}
 	// 并发 Enqueue 只有一个能占到槽位；落败方不入队、也不得释放槽位。
 	if _, loaded := q.inflight.LoadOrStore(req.streamPath, mergeTask); loaded {
@@ -219,6 +243,19 @@ func (q *SegmentMergeQueue) segmentLimit() int {
 	return limit
 }
 
+// segmentSource 返回段收集实现与其 DB 句柄。ok=false 表示既没有注入的 collect
+// 也没有可用 DB——合并依赖 record_streams，这是配置前提。Enqueue 与执行前复核
+// 共用本函数，保证两处用同一窗口/limit 看同一份数据。
+func (q *SegmentMergeQueue) segmentSource() (collect segmentCollector, db *gorm.DB, ok bool) {
+	if q.collect != nil {
+		return q.collect, q.pluginDB(), true
+	}
+	if q.plugin == nil || q.plugin.DB == nil {
+		return nil, nil, false
+	}
+	return collectMergeSegments, q.plugin.DB, true
+}
+
 // release 释放 t 占用的去重槽位。由 SegmentMergeTask.Go 的 defer 与 OnDispose
 // 调用，必须覆盖所有退出路径（包括合并失败与 panic），否则该流永远无法再次入队。
 //
@@ -233,17 +270,79 @@ func (q *SegmentMergeQueue) release(t *SegmentMergeTask) {
 	q.inflight.CompareAndDelete(t.streamPath, t)
 }
 
-// SegmentMergeTask 是单次合并任务。分段与插件/执行器都通过 queue 访问，
-// 便于 Task 5 在 Go 中接入 mergeAndReplace。
+// mergeDisposeWait 是 Dispose 等待合并 goroutine 退出的上限。超时后记 Error 并
+// 继续收尾：插件事件循环不能被一个卡死的合并无限阻塞。
+const mergeDisposeWait = 30 * time.Second
+
+// SegmentMergeTask 是单次合并任务。分段与插件/执行器都通过 queue 访问。
 type SegmentMergeTask struct {
 	task.Task
 
 	queue      *SegmentMergeQueue
 	streamPath string
 	since      time.Time
-	// until 是段收集窗口上界（与入队请求一致），仅用于日志/排障。
-	until    time.Time
+	// until 是段收集窗口上界（与入队请求一致），执行前复核与失败重登记都用它。
+	until time.Time
+	// expected 是入队时记录的期望段数，重登记收敛时原样带回。
+	expected int
 	segments []m7s.RecordStream
+	// done 在 Go 退出时关闭，供 Dispose 等待。由 Enqueue 建任务时创建；单测直接
+	// 构造的任务可以为 nil（Dispose 直接返回，Go 不 close）。
+	done chan struct{}
+}
+
+// acquireMergeSlot 取得一个全局合并名额。sem 为 nil（单测直接构造的队列）时
+// 视为不限并发。返回的 release 必须由调用方 defer 调用；ok=false 表示等待期间
+// 任务被停止（插件 dispose / 显式 stop），此时不得产生任何 IO。
+func (q *SegmentMergeQueue) acquireMergeSlot(ctx context.Context) (release func(), ok bool) {
+	if q == nil || q.sem == nil {
+		return func() {}, true
+	}
+	select {
+	case q.sem <- struct{}{}:
+		return func() { <-q.sem }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+// sameSegmentIDs 报告两组段的有序 ID 是否完全一致。
+func sameSegmentIDs(a, b []m7s.RecordStream) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID {
+			return false
+		}
+	}
+	return true
+}
+
+// confirmSegments 在执行前用与入队完全相同的窗口与 limit 重新收集段，要求有序
+// 段 ID 与入队时一致。
+//
+// 期间新增段（显式 fragment 分片、下一场会话、并发写库）或删除段都意味着「本次
+// 合并覆盖哪些文件」已不确定；此时放弃本次合并：不下载、不替换、不删任何对象，
+// 也不重新登记（触发层会为下一场重新登记）。
+func (t *SegmentMergeTask) confirmSegments() bool {
+	collect, db, ok := t.queue.segmentSource()
+	if !ok {
+		// 没有可用的收集途径（仅单测直接构造的任务）：没有权威来源可比对。
+		return true
+	}
+	segs, err := collect(db, t.streamPath, t.since, t.until, t.queue.segmentLimit())
+	if err != nil {
+		t.Warn("segment merge skipped: re-collect before merge failed",
+			"streamPath", t.streamPath, "since", t.since, "until", t.until, "error", err)
+		return false
+	}
+	if !sameSegmentIDs(segs, t.segments) {
+		t.Warn("segment merge skipped: segment set changed before merge",
+			"streamPath", t.streamPath, "enqueued", len(t.segments), "current", len(segs))
+		return false
+	}
+	return true
 }
 
 // Go 实现合并任务主体。
@@ -255,11 +354,48 @@ type SegmentMergeTask struct {
 // 合并是尽力而为：失败只记录 Error + 上传告警，绝不返回错误。返回错误会
 // 牵动 gotask 的重试与再次 dispose 语义，而重试并不安全（首段可能已被替换）。
 func (t *SegmentMergeTask) Go() error {
-	// 去重槽位必须在任何退出路径释放（含 panic）；按任务指针比对归属，不会
-	// 误删之后同路径新任务占用的槽位。
+	// 去重槽位与 done 必须在任何退出路径收尾（含 panic）；按任务指针比对归属，
+	// 不会误删之后同路径新任务占用的槽位。
 	defer t.queue.release(t)
+	if t.done != nil {
+		defer close(t.done)
+	}
 
-	if err := t.mergeAndReplace(context.Background(), t.segments); err != nil {
+	// 用任务自己的 context：插件 dispose（/api/restart、进程退出）会取消它，
+	// 使下载/ffmpeg/DB 调用随之中止，不会在 DB/registry 关闭后继续写存储。
+	ctx := t.Task.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 全局名额必须在任何 IO（含磁盘空间检查）之前取得：检查与使用必须在同一
+	// 串行域，否则 N 路流可以先后通过检查再一起压垮磁盘。
+	release, ok := t.queue.acquireMergeSlot(ctx)
+	if !ok {
+		t.Debug("segment merge canceled while waiting for a merge slot",
+			"streamPath", t.streamPath)
+		return nil
+	}
+	defer release()
+	cfg := t.queue.settings()
+	if cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		defer cancel()
+	}
+
+	// 替换首段前确认该流当前没有再录：新一段正在写入时合并会与录制抢同一批
+	// 文件（首段被改名覆盖），且新段内容不在本次窗口内。plugin 为空（单测直接
+	// 构造的任务）时跳过该检查。
+	if t.queue.plugin != nil && t.queue.plugin.hasActiveRecording(t.streamPath) {
+		t.Warn("segment merge skipped: stream is recording again, skip merge",
+			"streamPath", t.streamPath, "since", t.since, "until", t.until)
+		return nil
+	}
+	if !t.confirmSegments() {
+		return nil
+	}
+
+	if err := t.mergeAndReplace(ctx, t.segments); err != nil {
 		filePath := ""
 		if len(t.segments) > 0 {
 			filePath = t.segments[0].FilePath
@@ -267,8 +403,32 @@ func (t *SegmentMergeTask) Go() error {
 		t.Error("segment merge failed",
 			"streamPath", t.streamPath, "segments", len(t.segments),
 			"since", t.since, "until", t.until, "error", err)
+		if errors.Is(err, errMergeNotCommitted) {
+			// 首段已被合并产物替换（本地 rename / 对象上传成功），只是 DB 事务
+			// 没提交。标记文件仍在，消费同一窗口重试即可收敛、不会重复拼接；
+			// 其它失败不重登记（重试不安全）。
+			t.requeueNotCommittedMerge()
+		}
 		m7s.RaiseUploadAlarm(t.queue.pluginDB(), config.AlarmStorageException,
 			"segment merge failed", t.streamPath, filePath, err.Error())
 	}
 	return nil
+}
+
+// Dispose 等待合并 goroutine 退出后再返回，避免插件 dispose 关闭 DB/registry
+// 之后后台仍在写存储（首段已替换而 DB 事务必然失败的窗口）。
+//
+// gotask v1.0.5 的 Task.dispose() 先调用 handler.Dispose()，随后才执行
+// stopOnce/resources/afterDisposeListeners，本类型没有需要显式调用的基类
+// Dispose；因此这里只等待，不会跳过任何基类清理。等待有 30s 上限。
+func (t *SegmentMergeTask) Dispose() {
+	if t.done == nil {
+		return
+	}
+	select {
+	case <-t.done:
+	case <-time.After(mergeDisposeWait):
+		t.Error("segment merge: task still running at dispose timeout",
+			"streamPath", t.streamPath, "wait", mergeDisposeWait)
+	}
 }

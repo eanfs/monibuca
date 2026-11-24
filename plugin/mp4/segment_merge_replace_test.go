@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,7 +20,12 @@ import (
 
 // fakeMergeBackend 是只记录调用序列的最小 Storage 实现。
 // 注意它**不**实现 storage.Downloader：用于验证能力缺失时整体放弃合并。
+//
+// mu 只保护方法内部的调用序列与对象表：默认串行的生产路径不需要它，但全局并发
+// 上限是配置项（merge.maxconcurrent>1 时允许重叠），测试用同一后端跑两个任务时
+// 必须有它，否则 -race 会报并发读写 map。
 type fakeMergeBackend struct {
+	mu      sync.Mutex
 	calls   []string
 	sizes   map[string]int64
 	objects map[string][]byte
@@ -34,7 +40,11 @@ type fakeMergeBackend struct {
 	failCreateErr  error
 }
 
-func (b *fakeMergeBackend) record(call string) { b.calls = append(b.calls, call) }
+func (b *fakeMergeBackend) record(call string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, call)
+}
 
 func (b *fakeMergeBackend) CreateFile(ctx context.Context, path string) (storage.File, error) {
 	b.record("create:" + path)
@@ -46,7 +56,9 @@ func (b *fakeMergeBackend) CreateFile(ctx context.Context, path string) (storage
 
 func (b *fakeMergeBackend) OpenFile(ctx context.Context, path string) (storage.File, error) {
 	b.record("open:" + path)
+	b.mu.Lock()
 	data, ok := b.objects[path]
+	b.mu.Unlock()
 	if !ok {
 		return nil, storage.ErrFileNotFound
 	}
@@ -55,6 +67,8 @@ func (b *fakeMergeBackend) OpenFile(ctx context.Context, path string) (storage.F
 
 func (b *fakeMergeBackend) Delete(ctx context.Context, path string) error {
 	b.record("delete:" + path)
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	delete(b.objects, path)
 	return nil
 }
@@ -65,6 +79,8 @@ func (b *fakeMergeBackend) Exists(ctx context.Context, path string) (bool, error
 
 func (b *fakeMergeBackend) GetSize(ctx context.Context, path string) (int64, error) {
 	b.record("size:" + path)
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if size, ok := b.sizes[path]; ok {
 		return size, nil
 	}
@@ -132,6 +148,7 @@ func (f *fakeMergeFile) Close() error {
 	if f.path == f.backend.closeErrPath && f.backend.closeErr != nil {
 		return f.backend.closeErr
 	}
+	f.backend.mu.Lock()
 	if f.backend.objects == nil {
 		f.backend.objects = map[string][]byte{}
 	}
@@ -142,6 +159,7 @@ func (f *fakeMergeFile) Close() error {
 		}
 		f.backend.sizes[f.path] = f.backend.uploadedSize
 	}
+	f.backend.mu.Unlock()
 	return nil
 }
 
@@ -627,6 +645,10 @@ func TestMergeMarkerWriteFailureAbandonsMerge(t *testing.T) {
 
 // TestMergeMarkerSurvivesDBFailureAndConverges 钉住最关键的一条：
 // 上传成功但 DB 事务失败时标记必须保留；紧接着再跑一次直接收敛，不能重复拼接。
+//
+// 这是收敛逻辑的单元级验证：直接驱动 mergeAndReplace。生产中该路径由 FIX-5 的
+// 重登记触发——Go 收到 errMergeNotCommitted 后把同一窗口放回待合并表，看护 Tick
+// 再入队执行（见 TestMergeTaskRequeuesWhenDBNotCommitted）。
 func TestMergeMarkerSurvivesDBFailureAndConverges(t *testing.T) {
 	backend := &fakeMergeBackend{
 		sizes:        map[string]int64{"cam/a.mp4": 1, "cam/b.mp4": 1},

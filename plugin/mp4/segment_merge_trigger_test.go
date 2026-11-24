@@ -3,7 +3,10 @@ package plugin_mp4
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -811,6 +814,11 @@ func TestSegmentMergeQueueSurvivesRestart(t *testing.T) {
 			NewRecorder: func(config.Record) m7s.IRecorder { return rec },
 		}
 		p.RecordConfig.AutoResume.Merge.Enable = true
+		// Start 会先 LookPath(Merge.FFmpegPath)，缺失时有意不注册队列。用测试
+		// 二进制自身的路径保证队列一定注册（本用例只验证生命周期，不跑 ffmpeg）。
+		if exe, err := os.Executable(); err == nil {
+			p.RecordConfig.AutoResume.Merge.FFmpegPath = exe
+		}
 		// Start 会把 record.index 配置写进 pkg 层全局状态；保持开启，避免影响同包
 		// 其它用例对索引行为的假设。
 		p.RecordConfig.Index.Enable = true
@@ -849,6 +857,22 @@ func TestSegmentMergeQueueSurvivesRestart(t *testing.T) {
 	assertQueueAccepts(t, p2)
 }
 
+// TestStartSegmentMergeQueueDisabledWithoutFFmpeg 钉住 FIX-8：ffmpeg 不可用时
+// 只告警一次且完全不注册队列（mergeQueue 保持 nil，待合并条目到期后放弃），
+// 绝不因合并依赖缺失而影响录制。
+func TestStartSegmentMergeQueueDisabledWithoutFFmpeg(t *testing.T) {
+	p := &MP4Plugin{}
+	p.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	p.RecordConfig.AutoResume.Merge.Enable = true
+	p.RecordConfig.AutoResume.Merge.FFmpegPath = filepath.Join(t.TempDir(), "no-such-ffmpeg")
+
+	p.startSegmentMergeQueue()
+
+	if q := p.mergeQueue.Load(); q != nil {
+		t.Fatal("merge queue must not be registered when ffmpeg is unavailable")
+	}
+}
+
 // TestMergeConfigDefaults 钉住 mp4.record.autoresume.merge 全部配置项的默认值与
 // yaml 键绑定：用归一化后的规范键（全小写、无下划线）配合非默认值，逐个验证键
 // 真的绑定到了字段上。注意 pkg/config 两侧都归一化，ffmpeg_path/ffmpegPath 同样
@@ -872,6 +896,9 @@ func TestMergeConfigDefaults(t *testing.T) {
 	if got := m.SettleTimeout; got != 10*time.Minute {
 		t.Fatalf("merge.settletimeout default = %v, want 10m", got)
 	}
+	if got := m.MaxConcurrent; got != 1 {
+		t.Fatalf("merge.maxconcurrent default = %d, want 1 (全局串行)", got)
+	}
 	if m.KeepSegments {
 		t.Fatal("merge.keepsegments default = true, want false")
 	}
@@ -883,6 +910,7 @@ func TestMergeConfigDefaults(t *testing.T) {
 				"merge": map[string]any{
 					"enable":        false,
 					"ffmpegpath":    "/opt/ffmpeg/bin/ffmpeg",
+					"maxconcurrent": 3,
 					"tempdir":       "/data/merge-tmp",
 					"timeout":       "45m",
 					"settletimeout": "2m",
@@ -906,6 +934,9 @@ func TestMergeConfigDefaults(t *testing.T) {
 	}
 	if got := m2.SettleTimeout; got != 2*time.Minute {
 		t.Fatalf("merge.settletimeout = %v, want 2m", got)
+	}
+	if got := m2.MaxConcurrent; got != 3 {
+		t.Fatalf("merge.maxconcurrent = %d, want 3", got)
 	}
 	if !m2.KeepSegments {
 		t.Fatal("merge.keepsegments: true not bound")

@@ -2,6 +2,7 @@ package plugin_mp4
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"gorm.io/gorm"
 	"m7s.live/v5"
+	"m7s.live/v5/pkg/storage"
 )
 
 // newSegmentMergeTestDB 建一个文件 sqlite 并迁移 record_streams。
@@ -91,8 +93,9 @@ func TestCollectMergeSegmentsKeepsFirstSegmentStartedBeforeSince(t *testing.T) {
 	}
 }
 
-// TestCollectMergeSegmentsCreatedAtTolerance 钉住 created_at 的回看容差：
-// 开片即入库，首段 created_at 可能比 since 早几毫秒；容差内保留，容差外排除。
+// TestCollectMergeSegmentsCreatedAtTolerance 钉住 created_at 的回看容差：首段
+// created_at 恒 ≥ since（开片即入库），2s 只吸收时钟粒度；容差外必须排除——
+// 放宽会跨过上一场会话的尾部段（FIX-3）。
 func TestCollectMergeSegmentsCreatedAtTolerance(t *testing.T) {
 	db := newSegmentMergeTestDB(t)
 	since := time.Now().Add(-time.Hour)
@@ -105,8 +108,8 @@ func TestCollectMergeSegmentsCreatedAtTolerance(t *testing.T) {
 			t.Fatalf("insert %s: %v", fp, err)
 		}
 	}
-	insert("a/inside.mp4", since.Add(-10*time.Second)) // 容差内，保留
-	insert("a/outside.mp4", since.Add(-2*time.Minute)) // 容差外，排除
+	insert("a/inside.mp4", since.Add(-time.Second))    // 容差内，保留
+	insert("a/outside.mp4", since.Add(-5*time.Second)) // 容差外，排除
 
 	segs, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 0)
 	if err != nil {
@@ -114,6 +117,9 @@ func TestCollectMergeSegmentsCreatedAtTolerance(t *testing.T) {
 	}
 	if len(segs) != 1 || segs[0].FilePath != "a/inside.mp4" {
 		t.Fatalf("segs = %v, want only a/inside.mp4", segs)
+	}
+	if segmentLookbackSlack != 2*time.Second {
+		t.Fatalf("segmentLookbackSlack = %v, want 2s", segmentLookbackSlack)
 	}
 }
 
@@ -239,6 +245,42 @@ func TestCollectMergeSegmentsRespectsUntil(t *testing.T) {
 	}
 	if len(all) != 2 || all[0].FilePath != "a/old.mp4" || all[1].FilePath != "a/new.mp4" {
 		t.Fatalf("segs without until = %v, want [a/old.mp4 a/new.mp4]", all)
+	}
+}
+
+// TestDefaultLocalStorageLocateWithinAllowsRecordPath 钉住 FIX-6 的默认部署：
+// 未配置 storage.local 时 registry 隐式注入 "."（进程 cwd），本地合并/删除对
+// 合法录像路径必须能解析成功（否则默认部署下每个合并都产生一条存储告警）。
+func TestDefaultLocalStorageLocateWithinAllowsRecordPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	registry := storage.NewRegistry(nil)
+	st, err := registry.GetOrCreate(string(storage.StorageTypeLocal))
+	if err != nil {
+		t.Fatalf("GetOrCreate(local): %v", err)
+	}
+	local, ok := st.(*storage.LocalStorage)
+	if !ok {
+		t.Fatalf("default local storage = %T, want *storage.LocalStorage", st)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "live", "a.mp4")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	base, rel, err := local.LocateWithin("live/a.mp4", 1)
+	if err != nil {
+		t.Fatalf("LocateWithin(valid record path) err = %v, want nil", err)
+	}
+	resolved, err := filepath.Abs(filepath.Join(base, rel))
+	if err != nil {
+		t.Fatalf("abs resolved path: %v", err)
+	}
+	if resolved != target {
+		t.Fatalf("LocateWithin -> %q, want %q", resolved, target)
 	}
 }
 

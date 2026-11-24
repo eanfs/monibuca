@@ -241,6 +241,11 @@ func (p *MP4Plugin) registerResumeIntent(streamPath string, conf config.Record) 
 	// 窗口，旧条目不会收集到本场的段；而「时长到期/显式 stop 后立刻开下一场」
 	// 时旧条目往往刚登记（最后一段还在定稿），删除会静默吞掉上一场的合并机会。
 	now := time.Now()
+	// 同流已有旧意图时先为它登记待合并再覆盖：旧意图代表的录制已经结束，
+	// 它的段同样要等最后一段定稿后才能合并，直接覆盖会静默丢掉上一场的合并机会。
+	if old, ok := p.resumeStore.take(streamPath); ok {
+		p.trackPendingMerge(old)
+	}
 	it := &resumeIntent{
 		streamPath: streamPath,
 		conf:       conf,
@@ -367,7 +372,8 @@ func (p *MP4Plugin) resumeRecording(it *resumeIntent) {
 	}
 	remaining := time.Until(it.deadline)
 	if remaining <= 0 {
-		p.forgetResumeIntent(it.streamPath)
+		// 与其它意图结束点一致：先登记待合并（最后一段还要收尾），再删意图。
+		p.trackPendingMerge(p.forgetResumeIntent(it.streamPath))
 		return
 	}
 	pub := p.livePublisher(it.streamPath)

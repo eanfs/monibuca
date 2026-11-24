@@ -1,6 +1,7 @@
 package plugin_mp4
 
 import (
+	"os/exec"
 	"slices"
 	"sync"
 	"time"
@@ -309,13 +310,45 @@ func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(
 	p.Info("segment merge enqueued from pending table",
 		"streamPath", e.streamPath, "segments", count, "expected", e.expected,
 		"since", e.since, "until", e.until)
-	enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until})
+	enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected})
 	if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
 		// 入队期间条目已被删除（例如并发的 StopRecord 路径处理过）：只记 Debug，
 		// 同流的其它条目不受影响。
 		p.Debug("segment merge: pending entry removed during enqueue",
 			"streamPath", e.streamPath)
 	}
+}
+
+// requeueNotCommittedMerge 在「首段已被替换/上传成功但 DB 事务未提交」时，把
+// 同一 [since, until] 与 expected 重新放回待合并表，由看护 Tick 重试收敛。
+//
+// 收敛依据是首段旁的标记文件：首段当前大小与标记的 original_size 不同即说明替换
+// 已完成，重试只补 DB 与删段，不会重复拼接。deadline 取 SettleTimeout（最小 1m），
+// 超时后条目按常规策略放弃，不会永久驻留。plugin 为空（单测直接构造的任务）时
+// 跳过重登记。
+func (t *SegmentMergeTask) requeueNotCommittedMerge() {
+	if t.queue == nil || t.queue.plugin == nil {
+		return
+	}
+	settle := t.queue.plugin.RecordConfig.AutoResume.Merge.SettleTimeout
+	if settle < time.Minute {
+		settle = time.Minute
+	}
+	deadline := time.Now().Add(settle)
+	dropped := t.queue.plugin.pendingMerges.put(pendingMerge{
+		streamPath: t.streamPath,
+		since:      t.since,
+		until:      t.until,
+		expected:   t.expected,
+		deadline:   deadline,
+	})
+	if dropped != nil {
+		t.Warn("segment merge: too many pending merges for stream, dropped oldest",
+			"streamPath", dropped.streamPath, "since", dropped.since, "until", dropped.until,
+			"limit", maxPendingMergesPerStream)
+	}
+	t.Warn("segment merge: first segment replaced but DB not committed, re-queued for convergence",
+		"streamPath", t.streamPath, "since", t.since, "until", t.until, "retryBy", deadline)
 }
 
 // mergeQueueBusy 报告合并队列是否已有同一 streamPath 的合并在进行。
@@ -351,9 +384,28 @@ func (p *MP4Plugin) pendingMergeLimit() int {
 // 建立 happens-before，这里排序只是为了首轮 tick 就能看到队列。
 // 被拒时不写字段并记 Error，tick 会保留条目到 deadline 再告警，不静默。
 func (p *MP4Plugin) startSegmentMergeQueue() {
+	merge := p.RecordConfig.AutoResume.Merge
+	ffmpegPath := merge.FFmpegPath
+	if ffmpegPath == "" {
+		ffmpegPath = "ffmpeg"
+	}
+	// 合并的全部执行能力都来自 ffmpeg；不可用时直接不注册队列（mergeQueue 保持
+	// nil），待合并条目到期后由 tick 放弃并告警一次，录制本身不受影响。
+	if _, err := exec.LookPath(ffmpegPath); err != nil {
+		p.Warn("segment merge disabled: ffmpeg not found",
+			"ffmpegPath", ffmpegPath, "error", err)
+		return
+	}
+	// 全局串行（默认 1）：多路同时下载/拼接/上传会重现 finalize storm 的 IO 形态。
+	// 0/负数按 1 处理，配置写错不应退化成「无上限」。
+	maxConcurrent := merge.MaxConcurrent
+	if maxConcurrent < 1 {
+		maxConcurrent = 1
+	}
 	q := &SegmentMergeQueue{
 		plugin: p,
-		runner: ffmpegRunner{path: p.RecordConfig.AutoResume.Merge.FFmpegPath},
+		runner: ffmpegRunner{path: merge.FFmpegPath},
+		sem:    make(chan struct{}, maxConcurrent),
 	}
 	child := p.AddTask(q)
 	if rejected, reason := m7s.AddTaskRejected(p, child); rejected {
@@ -361,4 +413,7 @@ func (p *MP4Plugin) startSegmentMergeQueue() {
 		return
 	}
 	p.mergeQueue.Store(q)
+	// 回收上次进程遗留（或上传失败被有意保留）的合并临时目录；一次性任务，
+	// 立即完成。注册顺序在队列之后：队列接纳是合并能力可用的前提。
+	p.AddTask(&mergeTempDirCleanupTask{root: mergeTempRoot(merge.TempDir)})
 }

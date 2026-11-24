@@ -82,8 +82,12 @@ type MP4Plugin struct {
 			Interval    time.Duration `default:"5s" desc:"续录看护的检查间隔"`
 			MaxSegments int           `default:"0" desc:"单个录制最多产生的段数（首段计入），0 表示不限制"`
 			Merge       struct {
-				Enable        bool          `default:"true" desc:"断流续录产生的多段在录制结束后合并为单文件上传"`
-				FFmpegPath    string        `default:"ffmpeg" desc:"ffmpeg 可执行文件路径"`
+				Enable     bool   `default:"true" desc:"断流续录产生的多段在录制结束后合并为单文件上传"`
+				FFmpegPath string `default:"ffmpeg" desc:"ffmpeg 可执行文件路径"`
+				// MaxConcurrent 是全局合并并发上限。默认 1 表示全局串行：合并要
+				// 下载段、跑 ffmpeg、再上传，多路同时进行会重现 finalize storm 的
+				// IO 形态（磁盘读放大 + 录制侧 reader too slow）。
+				MaxConcurrent int           `default:"1" desc:"同时执行的合并任务上限，默认 1（全局串行，避免多路同时下载/拼接挤占录制 IO）；0 或负数按 1 处理"`
 				TempDir       string        `desc:"合并临时目录，空则用系统临时目录"`
 				Timeout       time.Duration `default:"30m" desc:"单次合并超时"`
 				SettleTimeout time.Duration `default:"10m" desc:"等待最后一段定稿的最长时间：录制意图结束后按该窗口重试收集段，超时则按已有段合并（≥2 段）或放弃"`

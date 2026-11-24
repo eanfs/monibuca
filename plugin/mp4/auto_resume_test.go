@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"m7s.live/v5"
 	"m7s.live/v5/pkg/config"
 )
 
@@ -298,6 +299,48 @@ func TestAutoResumeTickSkipsIntentRemovedDuringTick(t *testing.T) {
 		func(*resumeIntent) { t.Fatal("intent removed during tick must not be resumed") },
 		now,
 	)
+}
+
+// TestResumeRecordingExpiredRegistersPendingMerge 钉住 FIX-8：resumeRecording 的
+// 「剩余时长 <= 0」分支同样要先登记待合并（最后一段还要收尾），再删除意图。
+func TestResumeRecordingExpiredRegistersPendingMerge(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	p.Server = &m7s.Server{}
+	it := newTestResumeIntent("live/a", time.Now().Add(-time.Minute), 2)
+	it.deadline = time.Now().Add(-time.Second)
+	p.resumeStore.put(it)
+
+	p.resumeRecording(it)
+
+	if n := len(p.resumeStore.snapshot()); n != 0 {
+		t.Fatalf("intent left after expired resume: %d", n)
+	}
+	e := assertPendingMerge(t, p)
+	if !e.since.Equal(it.since) || e.expected != 2 {
+		t.Fatalf("pending entry = %+v, want since=%v expected=2", e, it.since)
+	}
+}
+
+// TestRegisterResumeIntentTracksReplacedIntent 钉住 FIX-8：同流新 start 覆盖旧
+// 意图前，旧意图必须先登记待合并，否则上一场录制永远不会被合并。
+func TestRegisterResumeIntentTracksReplacedIntent(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	old := newTestResumeIntent("live/a", time.Now().Add(-time.Hour), 3)
+	p.resumeStore.put(old)
+
+	p.registerResumeIntent("live/a", config.Record{FilePath: ".", Duration: time.Minute})
+
+	entries := p.pendingMerges.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("pending entries = %+v, want 1 for the replaced intent", entries)
+	}
+	if !entries[0].since.Equal(old.since) || entries[0].expected != 3 {
+		t.Fatalf("pending entry = %+v, want the replaced intent (since=%v expected=3)", entries[0], old.since)
+	}
+	snap := p.resumeStore.snapshot()
+	if len(snap) != 1 || snap[0].since.Equal(old.since) {
+		t.Fatalf("resume store = %+v, want only the new intent", snap)
+	}
 }
 
 // TestAutoResumeConfigBinding 钉住 yaml 键 mp4.record.autoresume.{enable,maxwait}
