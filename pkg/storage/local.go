@@ -199,6 +199,22 @@ func hasDotDotSegment(path string) bool {
 	return false
 }
 
+// isRootEscapeError 报告 os.Root 返回的「路径逃出根」错误。
+// Go 未导出 errPathEscapes 哨兵值（os 包的内部变量），errors.Is 无法识别，
+// 只能按错误文本匹配；这是一处已知的脆弱点，收敛到单一 helper 以便将来 Go
+// 提供导出 API 时只改这里。注意必须先排除 os.IsNotExist / os.IsPermission：
+// 它们分别表示「不存在」与「真实的权限/IO 错误」，都不是路径逃逸。
+func isRootEscapeError(err error) bool {
+	if err == nil || os.IsNotExist(err) || os.IsPermission(err) {
+		return false
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err != nil && strings.Contains(pe.Err.Error(), "path escapes from parent")
+	}
+	return false
+}
+
 // LocateWithin 校验并规范化 path，返回其所在存储根的绝对路径 base 与根内相对名 rel。
 // 调用方对既有文件的任何读写/替换都必须通过 os.OpenRoot(base) 操作 rel，
 // 不得用字符串重新拼接后直接 os.* 打开（校验与使用之间可能被替换符号链接）。
@@ -207,7 +223,8 @@ func hasDotDotSegment(path string) bool {
 // 绝对 DB 路径不需要 ".."，而带 ".." 的组合在符号链接下可能让词法校验与内核
 // 解析给出不同结果。相对路径按 objectRelPath 校验（含 Win32 尾部空格/点归一化）。
 // 内核侧用 os.Root 复核：路径已存在时 Stat（符号链接越界会失败）；尚不存在时
-// 要求父目录链在根内且存在（父目录不存在/逃逸均返回 ErrInvalidObjectPath）。
+// 要求父目录在根内且存在。只有真正的越界才返回 ErrInvalidObjectPath——
+// 文件/父目录不存在返回 ErrFileNotFound，权限/IO 等错误包装后原样返回。
 func (s *LocalStorage) LocateWithin(path string, storageLevel int) (base, rel string, err error) {
 	if storageLevel == 0 {
 		storageLevel = 1
@@ -243,29 +260,27 @@ func (s *LocalStorage) LocateWithin(path string, storageLevel int) (base, rel st
 	}
 	defer root.Close()
 	if _, statErr := root.Stat(rel); statErr != nil {
-		if !os.IsNotExist(statErr) {
-			// 符号链接逃逸等：内核侧拒绝。
+		switch {
+		case os.IsNotExist(statErr):
+			// 文件尚不存在：至少要求父目录链在根内且存在。用 Stat 而不是
+			// OpenRoot，避免为一次校验额外持有一个目录句柄（忘了关闭就是 fd 泄漏）。
+			if _, dirErr := root.Stat(filepath.Dir(rel)); dirErr != nil {
+				if os.IsNotExist(dirErr) {
+					return "", "", ErrFileNotFound
+				}
+				if isRootEscapeError(dirErr) {
+					return "", "", ErrInvalidObjectPath
+				}
+				return "", "", fmt.Errorf("resolve %q within storage root: %w", path, dirErr)
+			}
+		case isRootEscapeError(statErr):
 			return "", "", ErrInvalidObjectPath
-		}
-		// 文件尚不存在：至少要求父目录链在根内且存在。用 Stat 而不是
-		// OpenRoot，避免为一次校验额外持有一个目录句柄（忘了关闭就是 fd 泄漏）。
-		if _, dirErr := root.Stat(filepath.Dir(rel)); dirErr != nil {
-			return "", "", ErrInvalidObjectPath
+		default:
+			// EACCES/EIO 等不是路径逃逸：不能伪装成安全拒绝，否则排障时误导。
+			return "", "", fmt.Errorf("resolve %q within storage root: %w", path, statErr)
 		}
 	}
 	return base, rel, nil
-}
-
-// FullPathWithin 返回 path 在指定存储级别根目录下的规范化绝对路径。
-// 它是 LocateWithin 的薄封装，仅供创建本任务自己的新临时文件名；需要改写/替换
-// 既有文件时必须直接用 LocateWithin + os.OpenRoot（字符串路径在校验之后可能
-// 被替换成指向根外的符号链接）。
-func (s *LocalStorage) FullPathWithin(path string, storageLevel int) (string, error) {
-	base, rel, err := s.LocateWithin(path, storageLevel)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(base, rel), nil
 }
 
 func (s *LocalStorage) CreateFile(ctx context.Context, path string) (File, error) {

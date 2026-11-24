@@ -304,9 +304,19 @@ func TestLocalStorageDownloadToNotFound(t *testing.T) {
 	}
 }
 
-// TestLocalStorageFullPathWithin 钉住多段合并写入路径的存储根校验：相对路径按
+// locateFullPath 把 LocateWithin 的 (base, rel) 拼成绝对路径，供需要断言
+// 规范化结果的用例使用（生产代码不再提供该薄封装）。
+func locateFullPath(st *LocalStorage, path string, level int) (string, error) {
+	base, rel, err := st.LocateWithin(path, level)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, rel), nil
+}
+
+// TestLocalStorageLocateWithin 钉住多段合并写入路径的存储根校验：相对路径按
 // 存储级别解析，绝对路径只允许落在对应根内；".." 与符号链接逃逸必须拒绝。
-func TestLocalStorageFullPathWithin(t *testing.T) {
+func TestLocalStorageLocateWithin(t *testing.T) {
 	dir := t.TempDir()
 	backup := t.TempDir()
 	outside := t.TempDir()
@@ -331,24 +341,24 @@ func TestLocalStorageFullPathWithin(t *testing.T) {
 	}
 
 	// 相对路径：主存储与备用存储分别解析到对应根。
-	if got, err := st.FullPathWithin("sub/a.mp4", 1); err != nil || got != inside {
-		t.Fatalf("FullPathWithin(relative, level=1) = %q, %v; want %q", got, err, inside)
+	if got, err := locateFullPath(st, "sub/a.mp4", 1); err != nil || got != inside {
+		t.Fatalf("LocateWithin(relative, level=1) = %q, %v; want %q", got, err, inside)
 	}
-	if got, err := st.FullPathWithin("b.mp4", 2); err != nil || got != backupObj {
-		t.Fatalf("FullPathWithin(relative, level=2) = %q, %v; want %q", got, err, backupObj)
+	if got, err := locateFullPath(st, "b.mp4", 2); err != nil || got != backupObj {
+		t.Fatalf("LocateWithin(relative, level=2) = %q, %v; want %q", got, err, backupObj)
 	}
 	// 绝对路径在根内：返回规范化形式。
-	if got, err := st.FullPathWithin(inside, 1); err != nil || got != inside {
-		t.Fatalf("FullPathWithin(abs inside) = %q, %v; want %q", got, err, inside)
+	if got, err := locateFullPath(st, inside, 1); err != nil || got != inside {
+		t.Fatalf("LocateWithin(abs inside) = %q, %v; want %q", got, err, inside)
 	}
 	// 绝对路径在根外：拒绝。
-	if _, err := st.FullPathWithin(outsideObj, 1); !errors.Is(err, ErrInvalidObjectPath) {
-		t.Fatalf("FullPathWithin(abs outside) err = %v, want ErrInvalidObjectPath", err)
+	if _, err := locateFullPath(st, outsideObj, 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("LocateWithin(abs outside) err = %v, want ErrInvalidObjectPath", err)
 	}
 	// 相对路径越界：拒绝。
 	for _, path := range []string{"../escape.mp4", "sub/../../escape.mp4", "/etc/passwd"} {
-		if _, err := st.FullPathWithin(path, 1); !errors.Is(err, ErrInvalidObjectPath) {
-			t.Fatalf("FullPathWithin(%q) err = %v, want ErrInvalidObjectPath", path, err)
+		if _, err := locateFullPath(st, path, 1); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Fatalf("LocateWithin(%q) err = %v, want ErrInvalidObjectPath", path, err)
 		}
 	}
 
@@ -356,8 +366,8 @@ func TestLocalStorageFullPathWithin(t *testing.T) {
 	if err := os.Symlink(outsideObj, filepath.Join(dir, "link.mp4")); err != nil {
 		t.Skipf("symlink unsupported: %v", err)
 	}
-	if _, err := st.FullPathWithin("link.mp4", 1); !errors.Is(err, ErrInvalidObjectPath) {
-		t.Fatalf("FullPathWithin(symlink escape) err = %v, want ErrInvalidObjectPath", err)
+	if _, err := locateFullPath(st, "link.mp4", 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("LocateWithin(symlink escape) err = %v, want ErrInvalidObjectPath", err)
 	}
 }
 
@@ -385,8 +395,8 @@ func TestLocalStorageLocateWithinRejectsDotDot(t *testing.T) {
 		"/tmp/x/../y.mp4",
 	}
 	for _, path := range paths {
-		if got, err := st.FullPathWithin(path, 1); !errors.Is(err, ErrInvalidObjectPath) {
-			t.Fatalf("FullPathWithin(%q) = %q, %v; want ErrInvalidObjectPath", path, got, err)
+		if got, err := locateFullPath(st, path, 1); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Fatalf("LocateWithin(%q) = %q, %v; want ErrInvalidObjectPath", path, got, err)
 		}
 		if _, _, err := st.LocateWithin(path, 1); !errors.Is(err, ErrInvalidObjectPath) {
 			t.Fatalf("LocateWithin(%q) err = %v, want ErrInvalidObjectPath", path, err)
@@ -418,13 +428,13 @@ func TestLocalStorageLocateWithinDoesNotLeakFD(t *testing.T) {
 	}
 	target := filepath.Join(dir, "sub", "new.mp4")
 	// 预热一次后再取基线，排除一次性资源（如首次打开存储根）的干扰。
-	if _, err := st.FullPathWithin(target, 1); err != nil {
-		t.Fatalf("FullPathWithin(new file) err = %v, want nil", err)
+	if _, _, err := st.LocateWithin(target, 1); err != nil {
+		t.Fatalf("LocateWithin(new file) err = %v, want nil", err)
 	}
 	before := countOpenFDs(t)
 	for i := 0; i < 3; i++ {
-		if _, err := st.FullPathWithin(target, 1); err != nil {
-			t.Fatalf("FullPathWithin(new file) call %d err = %v, want nil", i, err)
+		if _, _, err := st.LocateWithin(target, 1); err != nil {
+			t.Fatalf("LocateWithin(new file) call %d err = %v, want nil", i, err)
 		}
 	}
 	if after := countOpenFDs(t); after > before {
@@ -441,14 +451,59 @@ func countOpenFDs(t *testing.T) int {
 	return len(entries)
 }
 
-// TestLocalStorageFullPathWithinRefusesUnsafeRoot 钉住「存储根不能是 cwd/文件系统根」
+// TestLocalStorageLocateWithinRefusesUnsafeRoot 钉住「存储根不能是 cwd/文件系统根」
 // 对写入路径同样生效：registry 默认注入 "." 时不能把任意 cwd 路径解析为可写目标。
-func TestLocalStorageFullPathWithinRefusesUnsafeRoot(t *testing.T) {
+func TestLocalStorageLocateWithinRefusesUnsafeRoot(t *testing.T) {
 	st, err := NewLocalStorage(map[string]any{"path": "."})
 	if err != nil {
 		t.Fatalf("NewLocalStorage: %v", err)
 	}
-	if _, err := st.FullPathWithin("m7s.db", 1); !errors.Is(err, ErrInvalidObjectPath) {
-		t.Fatalf("FullPathWithin with cwd root err = %v, want ErrInvalidObjectPath", err)
+	if _, _, err := st.LocateWithin("m7s.db", 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("LocateWithin with cwd root err = %v, want ErrInvalidObjectPath", err)
+	}
+}
+
+// TestLocalStorageLocateWithinParentMissingIsNotFound 钉住 N-3 的错误分类：
+// 父目录不存在是「找不到」，不是「路径逃逸」；后者只用于 os.Root 的越界错误。
+func TestLocalStorageLocateWithinParentMissingIsNotFound(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewLocalStorage(map[string]any{"path": dir})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	if _, _, err := st.LocateWithin(filepath.Join(dir, "missing", "a.mp4"), 1); !errors.Is(err, ErrFileNotFound) {
+		t.Fatalf("LocateWithin(parent missing) err = %v, want ErrFileNotFound", err)
+	}
+}
+
+// TestLocalStorageLocateWithinPermissionErrorIsNotEscape 钉住 N-3：EACCES 等
+// 非逃逸错误必须原样包装返回，不得伪装成 ErrInvalidObjectPath。
+// 以 root 运行（或平台不强制权限）时 Stat 会成功，此时跳过。
+func TestLocalStorageLocateWithinPermissionErrorIsNotEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("目录权限语义与 Unix 不同")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	if err := os.MkdirAll(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(locked, "a.mp4"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	st, err := NewLocalStorage(map[string]any{"path": dir})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	_, _, locErr := st.LocateWithin("locked/a.mp4", 1)
+	if locErr == nil {
+		t.Skip("permission not enforced (running as root?)")
+	}
+	if errors.Is(locErr, ErrInvalidObjectPath) || errors.Is(locErr, ErrFileNotFound) {
+		t.Fatalf("LocateWithin(permission denied) err = %v, want wrapped non-classified error", locErr)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -202,6 +203,28 @@ func putMarker(t *testing.T, backend *fakeMergeBackend, filePath string, marker 
 		backend.objects = map[string][]byte{}
 	}
 	backend.objects[markerPathFor(filePath)] = data
+}
+
+// putRawMarker 以原始 JSON 预置标记，用于构造旧格式（只有 segment_ids）等
+// 无法用当前结构体表达的残留。
+func putRawMarker(t *testing.T, backend *fakeMergeBackend, filePath string, raw string) {
+	t.Helper()
+	if backend.objects == nil {
+		backend.objects = map[string][]byte{}
+	}
+	backend.objects[markerPathFor(filePath)] = []byte(raw)
+}
+
+// writeLocalMarker 在本地存储上预置合并标记（与首段同目录）。
+func writeLocalMarker(t *testing.T, markerFile string, marker segmentMergeMarker) {
+	t.Helper()
+	data, err := json.Marshal(marker)
+	if err != nil {
+		t.Fatalf("marshal marker: %v", err)
+	}
+	if err := os.WriteFile(markerFile, data, 0o644); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
 }
 
 // insertMergeRecords 插入若干条同流、已定稿的 progressive mp4 段记录，
@@ -508,12 +531,12 @@ func TestMergeMarkerConvergesWithoutRepasting(t *testing.T) {
 		"cam/a.mp4": 999,
 		"cam/b.mp4": 1,
 	}}
-	putMarker(t, backend, "cam/a.mp4", segmentMergeMarker{
-		OriginalSize: 1, SegmentIDs: []uint{1, 2}, ExpectedDuration: 8,
-	})
 	task, db, runner := newObjectMergeTask(t, backend, nil, false)
 	const streamPath = "cam/obj"
 	segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+	putMarker(t, backend, "cam/a.mp4", segmentMergeMarker{
+		OriginalSize: 1, Segments: markerSegments(segs), ExpectedDuration: 8,
+	})
 
 	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
 		t.Fatalf("mergeAndReplace: %v", err)
@@ -547,12 +570,12 @@ func TestMergeMarkerEqualRunsFullMerge(t *testing.T) {
 		"cam/a.mp4": 1,
 		"cam/b.mp4": 1,
 	}}
-	putMarker(t, backend, "cam/a.mp4", segmentMergeMarker{
-		OriginalSize: 1, SegmentIDs: []uint{1, 2}, ExpectedDuration: 8,
-	})
 	task, db, runner := newObjectMergeTask(t, backend, nil, false)
 	const streamPath = "cam/obj"
 	segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+	putMarker(t, backend, "cam/a.mp4", segmentMergeMarker{
+		OriginalSize: 1, Segments: markerSegments(segs), ExpectedDuration: 8,
+	})
 
 	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
 		t.Fatalf("mergeAndReplace: %v", err)
@@ -816,4 +839,317 @@ func TestFFprobePathDerivation(t *testing.T) {
 			t.Errorf("ffprobePath(%q) = %q, want %q", tc.ffmpeg, got, tc.want)
 		}
 	}
+}
+
+// TestMergeMarkerConvergenceKeepsSegmentsAddedAfterMerge 钉住 N-C1：段集合在
+// 「上次替换成功、DB 失败」之后又扩张（A,B → A,B,C）时，收敛只能处理标记覆盖的
+// A/B，绝不能删除从未被合并进首段的 C 的行与对象。
+func TestMergeMarkerConvergenceKeepsSegmentsAddedAfterMerge(t *testing.T) {
+	backend := &fakeMergeBackend{
+		sizes:   map[string]int64{"cam/a.mp4": 999, "cam/b.mp4": 1, "cam/c.mp4": 1},
+		objects: map[string][]byte{"cam/c.mp4": []byte("never merged content")},
+	}
+	task, db, runner := newObjectMergeTask(t, backend, nil, false)
+	const streamPath = "cam/obj"
+	segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4", "cam/c.mp4"})
+	putMarker(t, backend, "cam/a.mp4", segmentMergeMarker{
+		OriginalSize: 1, Segments: markerSegments(segs[:2]), ExpectedDuration: 8,
+	})
+
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("mergeAndReplace: %v", err)
+	}
+	if len(runner.inputs) != 0 {
+		t.Fatalf("ffmpeg must not run during convergence: %v", runner.inputs)
+	}
+	if n := countExactCalls(backend.calls, "create:cam/a.mp4"); n != 0 {
+		t.Fatalf("first segment must not be re-uploaded: %v", backend.calls)
+	}
+	if n := countExactCalls(backend.calls, "delete:cam/b.mp4"); n != 1 {
+		t.Fatalf("marker-covered segment B must be deleted exactly once: %v", backend.calls)
+	}
+	if n := countExactCalls(backend.calls, "delete:cam/c.mp4"); n != 0 {
+		t.Fatalf("segment C was never merged and must not be deleted: %v", backend.calls)
+	}
+	if _, ok := backend.objects["cam/c.mp4"]; !ok {
+		t.Fatal("segment C object must survive convergence")
+	}
+	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; ok {
+		t.Fatal("marker must be removed after successful convergence")
+	}
+
+	visible := visibleMergeRecords(t, db, streamPath)
+	if len(visible) != 2 {
+		t.Fatalf("visible records = %v, want first and C only", visible)
+	}
+	first, third := visible[0], visible[1]
+	if first.ID != segs[0].ID {
+		t.Fatalf("visible first ID = %d, want %d", first.ID, segs[0].ID)
+	}
+	if first.Duration != 8 {
+		t.Fatalf("first duration = %d, want 8 from marker", first.Duration)
+	}
+	if !first.EndTime.Equal(segs[1].EndTime) {
+		t.Fatalf("first end_time = %v, want marker last end_time %v", first.EndTime, segs[1].EndTime)
+	}
+	if third.ID != segs[2].ID {
+		t.Fatalf("visible third ID = %d, want untouched segment C %d", third.ID, segs[2].ID)
+	}
+	if third.Duration != 0 || !third.EndTime.Equal(segs[2].EndTime) {
+		t.Fatalf("segment C row was modified: duration=%d end_time=%v", third.Duration, third.EndTime)
+	}
+}
+
+// TestMergeMarkerMismatchedFirstSegmentIsIgnored 钉住收敛的身份前置条件：
+// 标记首段 ID 与当前首段不一致时零写操作——不合并、不删段、不删标记、不改 DB，
+// 返回 nil（不升级成告警）。
+func TestMergeMarkerMismatchedFirstSegmentIsIgnored(t *testing.T) {
+	backend := &fakeMergeBackend{sizes: map[string]int64{"cam/a.mp4": 999, "cam/b.mp4": 1}}
+	task, db, runner := newObjectMergeTask(t, backend, nil, false)
+	const streamPath = "cam/obj"
+	segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+	marker := segmentMergeMarker{OriginalSize: 1, Segments: markerSegments(segs), ExpectedDuration: 8}
+	marker.Segments[0].ID = segs[0].ID + 1000
+	putMarker(t, backend, "cam/a.mp4", marker)
+
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("identity mismatch must be a silent skip, got error: %v", err)
+	}
+	if len(runner.inputs) != 0 {
+		t.Fatalf("ffmpeg must not run: %v", runner.inputs)
+	}
+	for _, prefix := range []string{"create:", "finalize:", "delete:"} {
+		if idx := callIndex(backend.calls, prefix); idx >= 0 {
+			t.Fatalf("unexpected write call %q in %v", backend.calls[idx], backend.calls)
+		}
+	}
+	if visible := visibleMergeRecords(t, db, streamPath); len(visible) != 2 {
+		t.Fatalf("visible records = %d, want 2 (DB untouched)", len(visible))
+	}
+	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; !ok {
+		t.Fatal("marker must be left untouched when identity cannot be verified")
+	}
+}
+
+// TestMergeMarkerLegacyFormatIsIgnored 钉住旧格式（只有 segment_ids）标记：
+// 无法核对身份 → 保守处理，零写操作。
+func TestMergeMarkerLegacyFormatIsIgnored(t *testing.T) {
+	backend := &fakeMergeBackend{sizes: map[string]int64{"cam/a.mp4": 999, "cam/b.mp4": 1}}
+	task, db, runner := newObjectMergeTask(t, backend, nil, false)
+	const streamPath = "cam/obj"
+	segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+	// 旧格式：segment_ids 指明段身份，但新实现不再信任它。
+	putRawMarker(t, backend, "cam/a.mp4",
+		`{"original_size":1,"segment_ids":[`+jsonID(segs[0].ID)+`,`+jsonID(segs[1].ID)+`],"expected_duration":8}`)
+
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("legacy marker must be a silent skip, got error: %v", err)
+	}
+	if len(runner.inputs) != 0 {
+		t.Fatalf("ffmpeg must not run: %v", runner.inputs)
+	}
+	for _, prefix := range []string{"create:", "finalize:", "delete:"} {
+		if idx := callIndex(backend.calls, prefix); idx >= 0 {
+			t.Fatalf("unexpected write call %q in %v", backend.calls[idx], backend.calls)
+		}
+	}
+	if visible := visibleMergeRecords(t, db, streamPath); len(visible) != 2 {
+		t.Fatalf("visible records = %d, want 2 (DB untouched)", len(visible))
+	}
+	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; !ok {
+		t.Fatal("legacy marker must be left untouched")
+	}
+}
+
+func jsonID(id uint) string {
+	return strconv.FormatUint(uint64(id), 10)
+}
+
+// TestMergeConvergenceRowsAffectedZeroKeepsMarker 钉住收敛路径同样检查 RowsAffected：
+// 首段行已被并发软删时 UPDATE 命中 0 行必须回滚，保留标记、不删任何对象。
+func TestMergeConvergenceRowsAffectedZeroKeepsMarker(t *testing.T) {
+	backend := &fakeMergeBackend{sizes: map[string]int64{"cam/a.mp4": 999, "cam/b.mp4": 1}}
+	task, db, _ := newObjectMergeTask(t, backend, nil, false)
+	const streamPath = "cam/obj"
+	segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+	putMarker(t, backend, "cam/a.mp4", segmentMergeMarker{
+		OriginalSize: 1, Segments: markerSegments(segs), ExpectedDuration: 8,
+	})
+	if err := db.Delete(&m7s.RecordStream{}, segs[0].ID).Error; err != nil {
+		t.Fatalf("soft delete first row: %v", err)
+	}
+
+	if err := task.mergeAndReplace(context.Background(), segs); err == nil {
+		t.Fatal("expected rollback error when the first row is gone, got nil")
+	}
+	if n := countExactCalls(backend.calls, "delete:cam/b.mp4"); n != 0 {
+		t.Fatalf("segment deletes = %d, want 0 after convergence rollback: %v", n, backend.calls)
+	}
+	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; !ok {
+		t.Fatal("marker must survive a convergence rollback")
+	}
+}
+
+// TestMergeSkipsEmptyFirstSegment 钉住首段 size 0：合并必然产不出可用内容，
+// 直接 Warn + 返回 nil。此时标记语义退化（0 与任何非 0 都会被误判为已替换），
+// 因此有标记时也必须不动它。
+func TestMergeSkipsEmptyFirstSegment(t *testing.T) {
+	t.Run("without marker", func(t *testing.T) {
+		backend := &fakeMergeBackend{sizes: map[string]int64{"cam/a.mp4": 0, "cam/b.mp4": 1}}
+		task, db, runner := newObjectMergeTask(t, backend, nil, false)
+		const streamPath = "cam/obj"
+		segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+
+		if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+			t.Fatalf("empty first segment must be a silent skip, got error: %v", err)
+		}
+		if len(runner.inputs) != 0 {
+			t.Fatalf("ffmpeg must not run: %v", runner.inputs)
+		}
+		for _, prefix := range []string{"create:", "finalize:", "delete:"} {
+			if idx := callIndex(backend.calls, prefix); idx >= 0 {
+				t.Fatalf("unexpected write call %q in %v", backend.calls[idx], backend.calls)
+			}
+		}
+		if visible := visibleMergeRecords(t, db, streamPath); len(visible) != 2 {
+			t.Fatalf("visible records = %d, want 2 (DB untouched)", len(visible))
+		}
+	})
+
+	t.Run("with marker", func(t *testing.T) {
+		backend := &fakeMergeBackend{sizes: map[string]int64{"cam/a.mp4": 0, "cam/b.mp4": 1}}
+		task, db, runner := newObjectMergeTask(t, backend, nil, false)
+		const streamPath = "cam/obj"
+		segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+		putMarker(t, backend, "cam/a.mp4", segmentMergeMarker{
+			OriginalSize: 1, Segments: markerSegments(segs), ExpectedDuration: 8,
+		})
+
+		if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+			t.Fatalf("empty first segment must be a silent skip, got error: %v", err)
+		}
+		if len(runner.inputs) != 0 {
+			t.Fatalf("ffmpeg must not run: %v", runner.inputs)
+		}
+		if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; !ok {
+			t.Fatal("degenerate size-0 marker must be left untouched")
+		}
+		if visible := visibleMergeRecords(t, db, streamPath); len(visible) != 2 {
+			t.Fatalf("visible records = %d, want 2 (DB untouched)", len(visible))
+		}
+	})
+}
+
+// newLocalSidecarMerge 搭一个本地合并场景：两段内容很小的文件 + 注入 fake runner
+// （产物足够通过大小兜底校验），便于观察 sidecar 清理而不依赖真实 ffmpeg。
+func newLocalSidecarMerge(t *testing.T) (*SegmentMergeTask, *gorm.DB, *storage.LocalStorage, []m7s.RecordStream, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	seg1 := filepath.Join(root, "seg1.mp4")
+	seg2 := filepath.Join(root, "seg2.mp4")
+	if err := os.WriteFile(seg1, []byte("ab"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(seg2, []byte("cd"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	local, err := storage.NewLocalStorage(map[string]any{"path": root})
+	if err != nil {
+		t.Fatalf("new local storage: %v", err)
+	}
+	db := newSegmentMergeTestDB(t)
+	segs := insertMergeRecords(t, db, "cam/local", "local", []string{"seg1.mp4", "seg2.mp4"})
+	runner := &fakeMergeRunner{backend: &fakeMergeBackend{}}
+	task := newLocalMergeTask(t, db, local, runner)
+	return task, db, local, segs, seg1, seg2
+}
+
+// TestMergeLocalRemovesSegmentSidecars 钉住 M9：正常合并成功后清理首段遗留的
+// .m7sidx / .m7sidx.recovering，否则启动恢复会按旧索引为同一路径再插一行。
+func TestMergeLocalRemovesSegmentSidecars(t *testing.T) {
+	task, db, _, segs, seg1, seg2 := newLocalSidecarMerge(t)
+	for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
+		if err := os.WriteFile(seg1+suffix, []byte("idx"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("mergeAndReplace: %v", err)
+	}
+	for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
+		if _, err := os.Stat(seg1 + suffix); !os.IsNotExist(err) {
+			t.Fatalf("sidecar %q must be removed (err = %v)", suffix, err)
+		}
+	}
+	if _, err := os.Stat(seg2); !os.IsNotExist(err) {
+		t.Fatalf("second segment must be removed (err = %v)", err)
+	}
+	if visible := visibleMergeRecords(t, db, "cam/local"); len(visible) != 1 {
+		t.Fatalf("visible records = %d, want 1", len(visible))
+	}
+}
+
+// TestMergeLocalSidecarRemovalFailureIsBestEffort 钉住 sidecar 删除失败的降级：
+// 只 Warn，合并本身仍然成功（删除不了 .m7sidx 目录不影响已生效的合并结果）。
+func TestMergeLocalSidecarRemovalFailureIsBestEffort(t *testing.T) {
+	task, db, _, segs, seg1, _ := newLocalSidecarMerge(t)
+	sidecarDir := seg1 + ".m7sidx"
+	if err := os.MkdirAll(filepath.Join(sidecarDir, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sidecarDir, "child", "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("sidecar cleanup failure must not fail the merge: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sidecarDir, "child", "keep")); err != nil {
+		t.Fatalf("non-empty sidecar dir must be left as-is (remove fails, merge continues): %v", err)
+	}
+	if marker := seg1 + mergeMarkerSuffix; fileExists(marker) {
+		t.Fatalf("marker %q must be removed after successful merge", marker)
+	}
+	if visible := visibleMergeRecords(t, db, "cam/local"); len(visible) != 1 {
+		t.Fatalf("visible records = %d, want 1", len(visible))
+	}
+}
+
+// TestMergeConvergenceRemovesSegmentSidecars 钉住 N-4：收敛路径也要清理首段
+// 遗留 sidecar（上次可能崩在 rename 与收尾之间）。
+func TestMergeConvergenceRemovesSegmentSidecars(t *testing.T) {
+	task, db, _, segs, seg1, seg2 := newLocalSidecarMerge(t)
+	sidecar := seg1 + ".m7sidx"
+	if err := os.WriteFile(sidecar, []byte("idx"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeLocalMarker(t, seg1+mergeMarkerSuffix, segmentMergeMarker{
+		OriginalSize: 1, Segments: markerSegments(segs), ExpectedDuration: 8,
+	})
+
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("merging a convergent marker must succeed: %v", err)
+	}
+	if got, err := os.ReadFile(seg1); err != nil || string(got) != "ab" {
+		t.Fatalf("convergence must not rewrite the first segment: content=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(seg2); !os.IsNotExist(err) {
+		t.Fatalf("marker-covered second segment must be deleted (err = %v)", err)
+	}
+	if _, err := os.Stat(sidecar); !os.IsNotExist(err) {
+		t.Fatalf("convergence must remove stale sidecar (err = %v)", err)
+	}
+	if fileExists(seg1 + mergeMarkerSuffix) {
+		t.Fatal("marker must be removed after convergence")
+	}
+	visible := visibleMergeRecords(t, db, "cam/local")
+	if len(visible) != 1 || visible[0].Duration != 8 {
+		t.Fatalf("visible records = %v, want one row with duration 8", visible)
+	}
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

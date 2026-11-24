@@ -145,6 +145,33 @@ func TestCollectMergeSegmentsCollectsOnlyProgressiveMP4(t *testing.T) {
 	}
 }
 
+// TestCollectMergeSegmentsExcludesZeroDurationMP4 钉住恢复的 end_time > start_time
+// 判据：progressive mp4 的零时长行（无样本也会写 end_time）不得进入合并集合，
+// 否则会以空段喂给 ffmpeg（每场意图一条无谓告警）。
+func TestCollectMergeSegmentsExcludesZeroDurationMP4(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	since := time.Now().Add(-time.Hour)
+	start := since.Add(time.Minute)
+	insert := func(fp string, s, e time.Time) {
+		if err := db.Create(&m7s.RecordStream{
+			StreamPath: "cam/a", FilePath: fp, StorageType: "s3", Type: "mp4",
+			StartTime: s, EndTime: e,
+		}).Error; err != nil {
+			t.Fatalf("insert %s: %v", fp, err)
+		}
+	}
+	insert("a/normal.mp4", start, start.Add(time.Minute))
+	insert("a/zero.mp4", start.Add(2*time.Minute), start.Add(2*time.Minute)) // end_time == start_time
+
+	segs, err := collectMergeSegments(db, "cam/a", since, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segs) != 1 || segs[0].FilePath != "a/normal.mp4" {
+		t.Fatalf("segs = %v, want only a/normal.mp4", segs)
+	}
+}
+
 // TestCollectMergeSegmentsRespectsLimit limit>0 时只取 limit+1 行（多取一行供
 // 调用方判断是否超限），limit<=0 不限——防止异常时间窗一次 materialize 上千行。
 func TestCollectMergeSegmentsRespectsLimit(t *testing.T) {
@@ -204,6 +231,10 @@ func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 		{"fmp4 excluded", []m7s.RecordStream{mk("a.mp4"), withType(mk("b.mp4"), "fmp4")}, false},
 		// 两条记录指向同一路径时，删除「其余段」会删掉刚合并好的首段文件。
 		{"duplicate path", []m7s.RecordStream{mk("a.mp4"), mk("a.mp4")}, false},
+		// 去重前必须规范化："./a.mp4" 与 "a.mp4" 是同一文件（删除侧会把两者
+		// 解析成同一个 rel，若去重放行就会删掉刚合并的产物）。
+		{"duplicate normalized path", []m7s.RecordStream{mk("./a.mp4"), mk("a.mp4")}, false},
+		{"duplicate slash path", []m7s.RecordStream{mk("cam//a.mp4"), mk("cam/a.mp4")}, false},
 	}
 	for _, tc := range cases {
 		if got := shouldMerge(tc.segs); got != tc.want {
