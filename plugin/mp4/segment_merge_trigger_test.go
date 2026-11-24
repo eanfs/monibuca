@@ -850,9 +850,9 @@ func TestSegmentMergeQueueSurvivesRestart(t *testing.T) {
 }
 
 // TestMergeConfigDefaults 钉住 mp4.record.autoresume.merge 全部配置项的默认值与
-// yaml 键绑定：字段名归一化后必须与文档/部署模板里的键一致（全小写、无下划线），
-// 写错键会被静默忽略（见 CLAUDE.md 的配置键陷阱），所以不仅要断言默认值，还要
-// 用非默认值逐个验证键真的绑定到了字段上。
+// yaml 键绑定：用归一化后的规范键（全小写、无下划线）配合非默认值，逐个验证键
+// 真的绑定到了字段上。注意 pkg/config 两侧都归一化，ffmpeg_path/ffmpegPath 同样
+// 会绑定，本用例测不出拼写偏差；文档里的规范拼写由部署模板与 CLAUDE.md 保证。
 func TestMergeConfigDefaults(t *testing.T) {
 	p := &MP4Plugin{}
 	config.Parse(p, nil)
