@@ -117,7 +117,10 @@ func TestCollectMergeSegmentsCreatedAtTolerance(t *testing.T) {
 	}
 }
 
-func TestCollectMergeSegmentsIncludesFMP4AndExcludesOtherTypes(t *testing.T) {
+// TestCollectMergeSegmentsCollectsOnlyProgressiveMP4 钉住合并范围收窄：只有
+// progressive mp4 参与合并。fmp4 的 end_time 在录制过程中每 10s 推进，
+// 即使 end_time > start_time 也不能当作定稿判据，必须整体排除。
+func TestCollectMergeSegmentsCollectsOnlyProgressiveMP4(t *testing.T) {
 	db := newSegmentMergeTestDB(t)
 	since := time.Now().Add(-time.Hour)
 	insert := func(fp, recordType string, start time.Time, end time.Time) {
@@ -129,18 +132,16 @@ func TestCollectMergeSegmentsIncludesFMP4AndExcludesOtherTypes(t *testing.T) {
 		}
 	}
 	insert("a/1.mp4", "mp4", since.Add(time.Minute), since.Add(2*time.Minute))
-	insert("a/2.m4s", "fmp4", since.Add(3*time.Minute), since.Add(4*time.Minute))
+	// 进行中/已推进进度的 fmp4：end_time > start_time 也不得被收集。
+	insert("a/2.m4s", "fmp4", since.Add(3*time.Minute), since.Add(3*time.Minute+10*time.Second))
 	insert("a/3.flv", "flv", since.Add(5*time.Minute), since.Add(6*time.Minute))
 
 	segs, err := collectMergeSegments(db, "cam/a", since, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(segs) != 2 {
-		t.Fatalf("len = %d, want 2", len(segs))
-	}
-	if segs[0].Type != "mp4" || segs[1].Type != "fmp4" {
-		t.Fatalf("types = %q, %q, want mp4, fmp4", segs[0].Type, segs[1].Type)
+	if len(segs) != 1 || segs[0].FilePath != "a/1.mp4" {
+		t.Fatalf("segs = %v, want only a/1.mp4", segs)
 	}
 }
 
@@ -178,18 +179,31 @@ func TestCollectMergeSegmentsRespectsLimit(t *testing.T) {
 }
 
 func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
-	mk := func(fp, st string) m7s.RecordStream { return m7s.RecordStream{FilePath: fp, StorageType: st} }
+	mk := func(fp string) m7s.RecordStream {
+		return m7s.RecordStream{FilePath: fp, StorageType: "s3", Type: "mp4"}
+	}
+	withType := func(s m7s.RecordStream, typ string) m7s.RecordStream {
+		s.Type = typ
+		return s
+	}
+	withStorage := func(s m7s.RecordStream, st string) m7s.RecordStream {
+		s.StorageType = st
+		return s
+	}
 	cases := []struct {
 		name string
 		segs []m7s.RecordStream
 		want bool
 	}{
 		{"none", nil, false},
-		{"single", []m7s.RecordStream{mk("a.mp4", "s3")}, false},
-		{"two same", []m7s.RecordStream{mk("a.mp4", "s3"), mk("b.mp4", "s3")}, true},
-		{"mixed storage", []m7s.RecordStream{mk("a.mp4", "s3"), mk("b.mp4", "local")}, false},
-		{"empty storage", []m7s.RecordStream{mk("a.mp4", ""), mk("b.mp4", "")}, false},
-		{"empty path", []m7s.RecordStream{mk("", "s3"), mk("b.mp4", "s3")}, false},
+		{"single", []m7s.RecordStream{mk("a.mp4")}, false},
+		{"two same", []m7s.RecordStream{mk("a.mp4"), mk("b.mp4")}, true},
+		{"mixed storage", []m7s.RecordStream{mk("a.mp4"), withStorage(mk("b.mp4"), "local")}, false},
+		{"empty storage", []m7s.RecordStream{withStorage(mk("a.mp4"), ""), withStorage(mk("b.mp4"), "")}, false},
+		{"empty path", []m7s.RecordStream{{FilePath: "", StorageType: "s3", Type: "mp4"}, mk("b.mp4")}, false},
+		{"fmp4 excluded", []m7s.RecordStream{mk("a.mp4"), withType(mk("b.mp4"), "fmp4")}, false},
+		// 两条记录指向同一路径时，删除「其余段」会删掉刚合并好的首段文件。
+		{"duplicate path", []m7s.RecordStream{mk("a.mp4"), mk("a.mp4")}, false},
 	}
 	for _, tc := range cases {
 		if got := shouldMerge(tc.segs); got != tc.want {

@@ -2,10 +2,11 @@ package plugin_mp4
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"gorm.io/gorm"
@@ -19,21 +20,26 @@ import (
 // 30s 远小于同路流两次录制之间的间隔，不会混入上一场的段。
 const segmentLookbackSlack = 30 * time.Second
 
-// collectMergeSegments 返回 since 之后、指定流、已定稿的 mp4 录像段，按开始时间升序。
-// mp4 与 fmp4 都是可合并的 MP4 容器：Type 由 normalizeMP4RecordType 产生，可能是二者之一。
+// mergeRecordType 是唯一可合并的录像类型：progressive mp4。
+//
+// 不合并 fmp4：其 maybeFlushProgress 每 10s 推进 end_time/duration，录制中的行
+// 也满足「end_time 非空且大于 start_time」，没有可靠定稿判据；容器形态也与
+// ffmpeg concat 产出的 moov-first progressive MP4 不一致。progressive mp4 的
+// end_time 只在本地 trailer 重写、对象上传、延迟 DB 写入全部完成后才落库，
+// 因此 end_time IS NOT NULL 就是可靠的定稿信号。
+const mergeRecordType = "mp4"
+
+// collectMergeSegments 返回 since 之后、指定流、已定稿的 progressive mp4 段，
+// 按开始时间升序。
 // 时间窗口用 created_at 而不是 start_time：首段 StartTime 可能略早于 since（开片与登记
 // 合并意图存在竞态），按 start_time 过滤会静默丢掉开场；created_at 用回看容差兜底。
-//
-// end_time > start_time 排除「已写 end_time 但未真正定稿」的段：fmp4 开片即写入
-// EndTime=StartTime（见 DefaultRecorder.CreateStream），此时分段仍在写入，不能参与
-// 合并；progressive 段的 end_time 为 NULL，已被前一个条件排除。
 //
 // limit > 0 时只取 limit+1 行（多取一行供调用方判断是否超限），避免异常时间窗
 // 一次 materialize 上千行；limit <= 0 表示不限制。
 func collectMergeSegments(db *gorm.DB, streamPath string, since time.Time, limit int) ([]m7s.RecordStream, error) {
 	query := db.Where(
-		"stream_path = ? AND type IN ? AND created_at >= ? AND end_time IS NOT NULL AND end_time > start_time",
-		streamPath, []string{"mp4", "fmp4"}, since.Add(-segmentLookbackSlack),
+		"stream_path = ? AND type = ? AND created_at >= ? AND end_time IS NOT NULL",
+		streamPath, mergeRecordType, since.Add(-segmentLookbackSlack),
 	).Order("start_time ASC")
 	if limit > 0 {
 		query = query.Limit(limit + 1)
@@ -43,7 +49,11 @@ func collectMergeSegments(db *gorm.DB, streamPath string, since time.Time, limit
 	return segs, err
 }
 
-// shouldMerge 判定一组段是否需要合并：>=2 段、storage_type 一致且非空、file_path 非空。
+// shouldMerge 判定一组段是否需要合并：>=2 段、全部是 progressive mp4、
+// storage_type 非空且一致、file_path 非空且互不相同。
+//
+// file_path 去重是安全前提：两条记录指向同一路径时，删除「其余段」会删掉刚被
+// 合并产物替换的首段文件，导致 DB 有行而文件消失。
 func shouldMerge(segs []m7s.RecordStream) bool {
 	if len(segs) < 2 {
 		return false
@@ -52,10 +62,15 @@ func shouldMerge(segs []m7s.RecordStream) bool {
 	if storageType == "" {
 		return false
 	}
+	seen := make(map[string]struct{}, len(segs))
 	for _, seg := range segs {
-		if seg.FilePath == "" || seg.StorageType != storageType {
+		if seg.Type != mergeRecordType || seg.FilePath == "" || seg.StorageType != storageType {
 			return false
 		}
+		if _, dup := seen[seg.FilePath]; dup {
+			return false
+		}
+		seen[seg.FilePath] = struct{}{}
 	}
 	return true
 }
@@ -66,6 +81,10 @@ const (
 	localMergeDiskFactor  = 1.2
 	objectMergeDiskFactor = 2.2
 )
+
+// alreadyMergedRatio：首段大小达到全部段总大小的这一比例时，判定首段已含合并
+// 产物（上一次「上传成功但 DB 未提交」）。只跳过拼接与上传，DB/删段照常收敛。
+const alreadyMergedRatio = 0.95
 
 // mergeSettings 是执行合并所需的配置快照。plugin 为空（测试）时全为零值：
 // FFmpegPath 空 → 用 PATH 里的 ffmpeg；TempDir 空 → 系统临时目录；Timeout 0 → 不超时。
@@ -102,6 +121,14 @@ func (q *SegmentMergeQueue) resolveStorage(storageType string) (storage.Storage,
 	return q.plugin.Server.GetStorageForType(storageType)
 }
 
+// pluginDB 返回插件数据库；插件未接好时返回 nil（mergeAndReplace 据此拒绝合并）。
+func (q *SegmentMergeQueue) pluginDB() *gorm.DB {
+	if q == nil || q.plugin == nil {
+		return nil
+	}
+	return q.plugin.DB
+}
+
 // mergeAndReplace 执行「下载 → ffmpeg 拼接 → 上传覆盖首段 → DB 事务 → 删除其余段对象」。
 //
 // 安全边界（本任务最重要的约束）：在合并产物成功替换首段之前，绝不触碰任何原段
@@ -111,17 +138,15 @@ func (q *SegmentMergeQueue) resolveStorage(storageType string) (storage.Storage,
 //
 // 本地分支不用 CreateFile（它会立即 O_TRUNC 目标文件，中途失败就毁掉首段），
 // 而是让 ffmpeg 输出到目标目录下的隐藏临时文件，成功后 os.Rename 原子替换；
-// 对象存储分支用 CreateFile + TempFileFinalizer/io.Copy 上传，上传失败时远端
-// 对象不变。任一步失败都返回错误，由调用方（Go）告警并保留原状。
+// 对象存储分支用 CreateFile + TempFileFinalizer 上传，上传失败时远端对象不变。
+//
+// 返回 nil 也可能是「有意跳过」（能力缺失、已合并收敛）；只有真正的合并/上传/
+// DB 失败才返回错误，由调用方（Go）告警。
 func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.RecordStream) error {
 	if t.queue == nil {
 		return fmt.Errorf("segment merge: queue not initialized")
 	}
-	if len(segs) < 2 {
-		return fmt.Errorf("segment merge: 至少需要 2 段，实得 %d 段", len(segs))
-	}
-	db := t.queue.pluginDB()
-	if db == nil {
+	if t.queue.pluginDB() == nil {
 		return fmt.Errorf("segment merge: database not configured")
 	}
 	cfg := t.queue.settings()
@@ -129,6 +154,18 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
 		defer cancel()
+	}
+
+	// 复核段集合前提（M7）：排序副本 + 与 Enqueue 同一套 shouldMerge 判据。
+	// 触发方或注入的 collect 若给出乱序/重复/混类型的段，这里直接拒绝，
+	// 避免把错误的 end_time/duration 写进 DB 或删错对象。
+	segs = append([]m7s.RecordStream(nil), segs...)
+	sort.SliceStable(segs, func(i, j int) bool { return segs[i].StartTime.Before(segs[j].StartTime) })
+	if len(segs) < 2 {
+		return fmt.Errorf("segment merge: 至少需要 2 段，实得 %d 段", len(segs))
+	}
+	if !shouldMerge(segs) {
+		return fmt.Errorf("segment merge: 段集合不满足合并前提（类型/存储/路径/去重）")
 	}
 
 	// 先按段解析存储并做能力判定，再读取任何文件大小：能力缺失时整体放弃，
@@ -141,9 +178,6 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		}
 		storages[i] = st
 	}
-	// 分支由首段的存储决定，其余段必须同类型（shouldMerge 已保证 storage_type
-	// 一致，这里仍按解析结果复核，防止注入的 resolver 返回混合后端）。对象存储
-	// 分支还要求每一段都能下载到本地，否则整体放弃，不产生任何写操作。
 	_, useLocal := storages[0].(*storage.LocalStorage)
 	for i, st := range storages {
 		_, isLocal := st.(*storage.LocalStorage)
@@ -152,50 +186,93 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		}
 		if !useLocal {
 			if _, ok := st.(storage.Downloader); !ok {
-				return fmt.Errorf("segment merge: 存储 %q 不支持下载，无法合并", segs[i].StorageType)
+				// 能力缺失属配置限制（如 oss/cos 未实现 Downloader），不是异常：
+				// Warn + 放弃，不产生存储异常告警风暴。
+				t.Warn("segment merge skipped: storage does not support download",
+					"streamPath", t.streamPath, "storageType", segs[i].StorageType)
+				return nil
 			}
 		}
 	}
 
+	inputs, sizes, err := t.measureSegments(ctx, segs, storages, useLocal)
+	if err != nil {
+		return err
+	}
 	var totalSize int64
-	for i, seg := range segs {
-		size, err := storages[i].GetSize(ctx, seg.FilePath)
-		if err != nil {
-			return fmt.Errorf("segment merge: 读取段 %q 大小失败: %w", seg.FilePath, err)
+	for _, size := range sizes {
+		totalSize += size
+	}
+
+	// 已合并识别（C2）：上一次上传/rename 成功但 DB 事务失败时，首段路径已是
+	// 合并产物，而其余段记录与对象仍在。再拼一次会得到重复内容（8s→12s→…）。
+	// 此时只补做 DB 事务与删段，让状态收敛。
+	if totalSize > 0 && sizes[0] > 0 && float64(sizes[0]) >= float64(totalSize)*alreadyMergedRatio {
+		probePath := ""
+		if useLocal {
+			probePath = inputs[0]
 		}
-		if size > 0 {
-			totalSize += size
-		}
+		t.Warn("segment merge: first segment already appears merged, completing DB state only",
+			"streamPath", t.streamPath, "segments", len(segs),
+			"firstSize", sizes[0], "totalSize", totalSize)
+		return t.applyMergeResult(ctx, cfg, segs, storages, t.mergedDuration(ctx, cfg, probePath, segs))
 	}
 
 	if useLocal {
-		return t.mergeLocal(ctx, cfg, segs, storages, totalSize)
+		return t.mergeLocal(ctx, cfg, segs, storages, inputs, sizes)
 	}
-	return t.mergeObjectStorage(ctx, cfg, segs, storages, totalSize)
+	return t.mergeObjectStorage(ctx, cfg, segs, storages, sizes)
 }
 
-// pluginDB 返回插件数据库；插件未接好时返回 nil（mergeAndReplace 据此拒绝合并）。
-func (q *SegmentMergeQueue) pluginDB() *gorm.DB {
-	if q == nil || q.plugin == nil {
-		return nil
+// measureSegments 读取每段大小，并为本地产物准备经过存储根校验的绝对路径。
+//
+// 本地分支必须用 os.Stat（而不是 st.GetSize）：GetSize 恒按主存储目录解析、
+// 忽略 StorageLevel，迁移到备用目录（level=2）的段会被误判为不存在。对象分支
+// 没有本地路径，用 GetSize。
+func (t *SegmentMergeTask) measureSegments(ctx context.Context, segs []m7s.RecordStream, storages []storage.Storage, useLocal bool) ([]string, []int64, error) {
+	sizes := make([]int64, len(segs))
+	if !useLocal {
+		for i, seg := range segs {
+			size, err := storages[i].GetSize(ctx, seg.FilePath)
+			if err != nil {
+				return nil, nil, fmt.Errorf("segment merge: 读取段 %q 大小失败: %w", seg.FilePath, err)
+			}
+			if size > 0 {
+				sizes[i] = size
+			}
+		}
+		return nil, sizes, nil
 	}
-	return q.plugin.DB
+
+	inputs := make([]string, len(segs))
+	for i, seg := range segs {
+		local := storages[i].(*storage.LocalStorage)
+		abs, err := local.FullPathWithin(seg.FilePath, seg.StorageLevel)
+		if err != nil {
+			return nil, nil, fmt.Errorf("segment merge: 段 %q 路径不在存储根内: %w", seg.FilePath, err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return nil, nil, fmt.Errorf("segment merge: 读取段 %q 大小失败: %w", seg.FilePath, err)
+		}
+		inputs[i] = abs
+		if info.Size() > 0 {
+			sizes[i] = info.Size()
+		}
+	}
+	return inputs, sizes, nil
 }
 
 // mergeLocal 在本地存储上执行合并：ffmpeg 直接读原文件（只读），产物写在首段
 // 同目录的隐藏临时文件里，成功后 rename 原子替换首段；失败时目标文件全程未被触碰。
-func (t *SegmentMergeTask) mergeLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, totalSize int64) error {
-	target := storages[0].(*storage.LocalStorage).GetFullPath(segs[0].FilePath, segs[0].StorageLevel)
-	inputs := make([]string, len(segs))
-	for i, seg := range segs {
-		inputs[i] = storages[i].(*storage.LocalStorage).GetFullPath(seg.FilePath, seg.StorageLevel)
-	}
-	targetDir := filepath.Dir(target)
-	if err := t.checkMergeDiskSpace(targetDir, totalSize, localMergeDiskFactor); err != nil {
+func (t *SegmentMergeTask) mergeLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, inputs []string, sizes []int64) error {
+	target := inputs[0]
+	totalSize := sumSizes(sizes)
+	if err := t.checkMergeDiskSpace(filepath.Dir(target), totalSize, localMergeDiskFactor); err != nil {
 		return err
 	}
 
-	merged, err := createMergeTempFile(targetDir)
+	merged, err := createMergeTempFile(filepath.Dir(target))
 	if err != nil {
 		return err
 	}
@@ -212,27 +289,49 @@ func (t *SegmentMergeTask) mergeLocal(ctx context.Context, cfg mergeSettings, se
 	if err := t.runMerger(ctx, cfg, inputs, merged); err != nil {
 		return err
 	}
-	duration := t.mergedDuration(ctx, cfg, merged, segs)
+	duration, err := t.validatedMergedDuration(ctx, cfg, merged, segs, totalSize)
+	if err != nil {
+		return err
+	}
+	// CreateTemp 建的文件是 0600；恢复录制文件的常规权限，避免共享目录/外部工具读不到。
+	if err := os.Chmod(merged, 0o644); err != nil {
+		return fmt.Errorf("segment merge: 设置合并产物权限失败: %w", err)
+	}
 	if err := os.Rename(merged, target); err != nil {
 		return fmt.Errorf("segment merge: 替换首段文件失败: %w", err)
 	}
 	replaced = true
-	return t.applyMergeResult(ctx, cfg, segs, storages, duration)
+	if err := t.applyMergeResult(ctx, cfg, segs, storages, duration); err != nil {
+		return err
+	}
+	t.removeSegmentSidecars(target)
+	return nil
 }
 
 // mergeObjectStorage 在对象存储上执行合并：逐段下载到本次任务独占的临时目录，
 // ffmpeg 拼接后上传覆盖首段，最后删除其余段对象。
-func (t *SegmentMergeTask) mergeObjectStorage(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, totalSize int64) error {
+func (t *SegmentMergeTask) mergeObjectStorage(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, sizes []int64) error {
 	tempDir, err := os.MkdirTemp(cfg.TempDir, "m7s-merge-*")
 	if err != nil {
 		return fmt.Errorf("segment merge: 创建临时目录失败: %w", err)
 	}
-	// 只删除本任务创建的目录，绝不触碰 s3 的 s3writer_*.tmp 等既有残留。
+	merged := filepath.Join(tempDir, "merged.mp4")
+	// FinalizeFromTemp 成功后 merged 归存储后端所有：上传失败时后端可能有意保留
+	// 它供补传，此时跳过 RemoveAll（宁可见地泄漏磁盘，也不删掉后端保留的副本）。
+	keepTemp := false
 	defer func() {
+		if keepTemp {
+			t.Warn("segment merge: keeping temp dir after upload failure",
+				"dir", tempDir, "merged", merged)
+			return
+		}
+		// 只删除本任务创建的目录，绝不触碰 s3 的 s3writer_*.tmp 等既有残留。
 		if rmErr := os.RemoveAll(tempDir); rmErr != nil {
 			t.Warn("segment merge: remove temp dir failed", "dir", tempDir, "error", rmErr)
 		}
 	}()
+
+	totalSize := sumSizes(sizes)
 	if err := t.checkMergeDiskSpace(tempDir, totalSize, objectMergeDiskFactor); err != nil {
 		return err
 	}
@@ -246,12 +345,18 @@ func (t *SegmentMergeTask) mergeObjectStorage(ctx context.Context, cfg mergeSett
 		inputs[i] = dst
 	}
 
-	merged := filepath.Join(tempDir, "merged.mp4")
 	if err := t.runMerger(ctx, cfg, inputs, merged); err != nil {
 		return err
 	}
-	duration := t.mergedDuration(ctx, cfg, merged, segs)
-	if err := uploadMergedFile(ctx, storages[0], segs[0].FilePath, merged); err != nil {
+	duration, err := t.validatedMergedDuration(ctx, cfg, merged, segs, totalSize)
+	if err != nil {
+		return err
+	}
+	finalized, err := uploadMergedFile(ctx, storages[0], segs[0].FilePath, merged)
+	if err != nil {
+		if finalized {
+			keepTemp = true
+		}
 		return err
 	}
 	return t.applyMergeResult(ctx, cfg, segs, storages, duration)
@@ -274,6 +379,14 @@ func (t *SegmentMergeTask) checkMergeDiskSpace(dir string, totalSize int64, fact
 		return fmt.Errorf("segment merge: 磁盘空间不足，可用 %d 字节 < 需要 %d 字节", free, need)
 	}
 	return nil
+}
+
+func sumSizes(sizes []int64) int64 {
+	var total int64
+	for _, size := range sizes {
+		total += size
+	}
+	return total
 }
 
 // createMergeTempFile 在 dir 下创建一个唯一的隐藏 mp4 临时路径。ffmpeg 会用 -y
@@ -304,20 +417,73 @@ func (t *SegmentMergeTask) runMerger(ctx context.Context, cfg mergeSettings, inp
 	return nil
 }
 
-// mergedDuration 读取合并产物时长；ffprobe 不可用或解析失败时退化为段首末时间差
-// 的秒数。ffprobe 缺失绝不能导致合并失败（模板只配置 ffmpeg，不保证有 ffprobe）。
-func (t *SegmentMergeTask) mergedDuration(ctx context.Context, cfg mergeSettings, merged string, segs []m7s.RecordStream) time.Duration {
-	d, err := probeMergeDuration(ctx, cfg.FFmpegPath, merged)
-	if err == nil {
-		return d
+// expectedMergedDuration 是各段自身时长之和（不含断流空洞）。用于校验合并产物：
+// 退化值 last.EndTime-first.StartTime 会把断流等待时间算进去，不能作为期望值。
+func expectedMergedDuration(segs []m7s.RecordStream) time.Duration {
+	var total time.Duration
+	for _, seg := range segs {
+		if d := seg.EndTime.Sub(seg.StartTime); d > 0 {
+			total += d
+		}
 	}
-	t.Warn("segment merge: probe merged duration failed, using segment timestamps",
-		"streamPath", t.streamPath, "error", err)
-	d = segs[len(segs)-1].EndTime.Sub(segs[0].StartTime)
+	return total
+}
+
+// segmentTimestampSpan 是段首末时间差；断流有空洞时会高估（已接受的退化路径）。
+func segmentTimestampSpan(segs []m7s.RecordStream) time.Duration {
+	d := segs[len(segs)-1].EndTime.Sub(segs[0].StartTime)
 	if d < 0 {
-		d = 0
+		return 0
 	}
 	return d
+}
+
+// mergedDuration 读取指定本地产物的时长，失败时退化为段首末时间差。
+// probePath 为空（对象存储分支没有本地副本）时直接退化。
+func (t *SegmentMergeTask) mergedDuration(ctx context.Context, cfg mergeSettings, probePath string, segs []m7s.RecordStream) time.Duration {
+	if probePath != "" {
+		if d, err := probeMergeDuration(ctx, cfg.FFmpegPath, probePath); err == nil {
+			return d
+		} else {
+			t.Warn("segment merge: probe merged duration failed, using segment timestamps",
+				"streamPath", t.streamPath, "error", err)
+		}
+	}
+	return segmentTimestampSpan(segs)
+}
+
+// validatedMergedDuration 在替换首段之前校验合并产物，并返回要写入 DB 的时长。
+//
+// 校验规则：产物必须非空；ffprobe 可用时要求 |probed - 各段时长之和| 不超过
+// max(2s, 5%)；ffprobe 不可用（或产物无法解析）时退化为「产物大小至少是段
+// 总大小的一半」。任一不满足即放弃合并，原段不受影响。
+func (t *SegmentMergeTask) validatedMergedDuration(ctx context.Context, cfg mergeSettings, merged string, segs []m7s.RecordStream, totalSize int64) (time.Duration, error) {
+	info, err := os.Stat(merged)
+	if err != nil {
+		return 0, fmt.Errorf("segment merge: 校验合并产物失败: %w", err)
+	}
+	if info.Size() <= 0 {
+		return 0, fmt.Errorf("segment merge: 合并产物为空")
+	}
+	expected := expectedMergedDuration(segs)
+	if d, err := probeMergeDuration(ctx, cfg.FFmpegPath, merged); err == nil {
+		tolerance := expected / 20 // 5%
+		if tolerance < 2*time.Second {
+			tolerance = 2 * time.Second
+		}
+		diff := d - expected
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > tolerance {
+			return 0, fmt.Errorf("segment merge: 合并产物时长 %s 与期望 %s 相差超过 %s", d, expected, tolerance)
+		}
+		return d, nil
+	}
+	if totalSize > 0 && info.Size()*2 < totalSize {
+		return 0, fmt.Errorf("segment merge: 合并产物大小 %d 小于段总大小 %d 的一半", info.Size(), totalSize)
+	}
+	return segmentTimestampSpan(segs), nil
 }
 
 // applyMergeResult 先在一个事务里更新首段行、软删其余行，再删除其余段对象。
@@ -331,11 +497,19 @@ func (t *SegmentMergeTask) applyMergeResult(ctx context.Context, cfg mergeSettin
 		ids = append(ids, seg.ID)
 	}
 	err := t.queue.pluginDB().Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&m7s.RecordStream{}).Where("id = ?", first.ID).Updates(map[string]any{
+		res := tx.Model(&m7s.RecordStream{}).Where("id = ?", first.ID).Updates(map[string]any{
 			"end_time": last.EndTime,
 			"duration": durationSeconds(duration),
-		}).Error; err != nil {
-			return fmt.Errorf("update first segment: %w", err)
+		})
+		if res.Error != nil {
+			return fmt.Errorf("update first segment: %w", res.Error)
+		}
+		if res.RowsAffected == 0 {
+			// 首段行在收集后被并发软删：继续删余段/删对象会让整场录像从列表
+			// 消失，且合并内容写到无 DB 行的路径。回滚，交由上层告警。
+			t.Warn("segment merge: first segment row missing, rolling back",
+				"streamPath", t.streamPath, "id", first.ID, "filePath", first.FilePath)
+			return fmt.Errorf("first segment row %d is no longer writable", first.ID)
 		}
 		if err := tx.Delete(&m7s.RecordStream{}, ids).Error; err != nil {
 			return fmt.Errorf("delete merged segments: %w", err)
@@ -360,6 +534,17 @@ func (t *SegmentMergeTask) applyMergeResult(ctx context.Context, cfg mergeSettin
 	return nil
 }
 
+// removeSegmentSidecars 尽力删除首段遗留的恢复 sidecar。合并把首段替换成了
+// progressive MP4，旧 sidecar 若残留，启动恢复会按旧索引为同一路径再插一行。
+func (t *SegmentMergeTask) removeSegmentSidecars(target string) {
+	for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
+		p := target + suffix
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			t.Warn("segment merge: remove stale sidecar failed", "path", p, "error", err)
+		}
+	}
+}
+
 // deleteSegmentObject 删除单个原段对象。
 // 本地存储走带路径校验的入口：绝对路径历史数据用 RemoveWithin（限定在存储根内），
 // 相对路径按 storage_level 区分主/备目录；对象存储直接 Delete。
@@ -375,57 +560,53 @@ func deleteSegmentObject(ctx context.Context, st storage.Storage, seg m7s.Record
 
 // uploadMergedFile 用合并产物覆盖首段对象。
 //
-// 优先 FinalizeFromTemp（S3/OSS/COS 接管本地文件，省一次全量回拷）；不支持时
-// io.Copy + Close。任何失败都只能用 Discarder 收尾：对象存储的 Close 会触发上传，
-// 对已 O_TRUNC/空的文件 Close 会用空内容覆盖掉完好的首段对象。
-func uploadMergedFile(ctx context.Context, st storage.Storage, objectPath, merged string) error {
+// 所有内置后端都实现 TempFileFinalizer（S3/OSS/COS 接管本地文件，省一次全量
+// 回拷）；不支持时直接报错并 Discard，不再保留 io.Copy 回退路径——record.go
+// 已因「异步失败恢复会误删唯一副本」删除该路径。
+//
+// 返回值 finalized 表示 FinalizeFromTemp 是否成功：成功后 merged 的所有权归
+// 存储后端，调用方不得再删除它（上传失败时后端可能有意保留供补传）。
+func uploadMergedFile(ctx context.Context, st storage.Storage, objectPath, merged string) (bool, error) {
 	f, err := st.CreateFile(ctx, objectPath)
 	if err != nil {
-		return fmt.Errorf("segment merge: 打开首段目标失败: %w", err)
+		return false, fmt.Errorf("segment merge: 打开首段目标失败: %w", err)
 	}
-	if finalizer, ok := f.(storage.TempFileFinalizer); ok {
-		if err := finalizer.FinalizeFromTemp(merged); err != nil {
-			discardStorageFile(f)
-			return fmt.Errorf("segment merge: 接管合并产物失败: %w", err)
-		}
-	} else if err := copyFileToStorageFile(merged, f); err != nil {
-		discardStorageFile(f)
-		return err
+	finalizer, ok := f.(storage.TempFileFinalizer)
+	if !ok {
+		err := fmt.Errorf("segment merge: storage file %T does not implement TempFileFinalizer", f)
+		return false, errors.Join(err, discardStorageFile(f))
+	}
+	if err := finalizer.FinalizeFromTemp(merged); err != nil {
+		// FinalizeFromTemp 失败时所有权仍在我们手中；Discard 收尾，绝不 Close
+		// （对象存储的 Close 会触发上传，用空/不完整内容覆盖完好的首段）。
+		return false, errors.Join(fmt.Errorf("segment merge: 接管合并产物失败: %w", err), discardStorageFile(f))
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("segment merge: 上传合并产物失败: %w", err)
+		return true, fmt.Errorf("segment merge: 上传合并产物失败: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
-// discardStorageFile 尽力丢弃未完成的写入（不上传）；后端不支持 Discarder 时保留
-// 句柄不动——宁可泄漏一个句柄，也不能让 Close 把不完整内容传上去。
-func discardStorageFile(f storage.File) {
-	if d, ok := f.(storage.Discarder); ok {
-		_ = d.Discard()
+// discardStorageFile 丢弃未完成的写入并把 Discard 的错误透传给调用方：
+// Discarder 契约要求删除/关闭失败必须可观测，否则暂存文件会静默残留。
+func discardStorageFile(f storage.File) error {
+	d, ok := f.(storage.Discarder)
+	if !ok {
+		return fmt.Errorf("segment merge: storage file %T does not implement Discarder", f)
 	}
-}
-
-// copyFileToStorageFile 把本地文件完整写入 storage.File。
-func copyFileToStorageFile(src string, f storage.File) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return fmt.Errorf("segment merge: 打开合并产物失败: %w", err)
-	}
-	defer in.Close()
-	if _, err := io.Copy(f, in); err != nil {
-		return fmt.Errorf("segment merge: 写入合并产物失败: %w", err)
+	if err := d.Discard(); err != nil {
+		return fmt.Errorf("segment merge: discard storage file: %w", err)
 	}
 	return nil
 }
 
 // durationSeconds 把时长转换为 record_streams.duration（秒，uint32）。
-// 负数/零归零；超出 uint32 上限时饱和，避免溢出回绕成极小时长。
+// 按整秒截断（与列语义一致）；负数/零归零；超出上限时饱和。
 func durationSeconds(d time.Duration) uint32 {
 	if d <= 0 {
 		return 0
 	}
-	seconds := int64(d.Round(time.Second) / time.Second)
+	seconds := int64(d / time.Second)
 	if seconds <= 0 {
 		return 0
 	}
