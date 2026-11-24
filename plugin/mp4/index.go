@@ -112,9 +112,9 @@ type MP4Plugin struct {
 	// mergeQueue 是本次插件生命周期独占的录制段合并队列（Merge.Enable 时在
 	// Start 注册）。必须是每实例一个：进程内重启（/api/restart）会造新插件，
 	// 包级实例在上个生命周期已被 dispose，gotask 的 stopOnce 不重置，复用会让
-	// 之后所有入队被静默拒绝。写入发生在 Start、autoResumeTask 注册之前；
-	// 读取只发生在看护 Tick 的 goroutine。
-	mergeQueue *SegmentMergeQueue
+	// 之后所有入队被静默拒绝。用 atomic.Pointer：Start 写入与看护 Tick goroutine
+	// 的读取没有其它同步边（Tick 在子任务启动时即刻运行），不能靠注册顺序。
+	mergeQueue atomic.Pointer[SegmentMergeQueue]
 
 	// storageValidator 是录制存储校验的测试注入点；生产为 nil，走
 	// Server.ValidateRecordingStorage。API 接线测试不启动完整存储子系统，
@@ -279,15 +279,16 @@ func (p *MP4Plugin) Start() (err error) {
 	p.recoveryTask.Store(recoveryTask)
 	p.AddTask(recoveryTask)
 
+	// 多段合并队列：仅在合并开启时注册（合并关闭时没人会登记待合并条目，注册
+	// 空队列纯属浪费）。必须在 autoResumeTask 之前注册：看护 Tick 启动即跑，
+	// 首轮就应能看到队列。
+	if p.RecordConfig.AutoResume.Merge.Enable {
+		p.startSegmentMergeQueue()
+	}
 	// 录制断流自动恢复看护：仅开启时注册（空闲 Tick 也有开销）。
 	// 独立于 recoveryTask：前者只管崩溃残留定稿，这里管"流恢复后自动续录"。
 	if p.RecordConfig.AutoResume.Enable {
 		p.AddTask(&autoResumeTask{plugin: p})
-	}
-	// 多段合并队列：与续录看护相邻注册，仅在合并开启时注册（合并关闭时没人
-	// 会登记待合并条目，注册空队列纯属浪费）。
-	if p.RecordConfig.AutoResume.Merge.Enable {
-		p.startSegmentMergeQueue()
 	}
 	// go func() { //处理所有异常，录像中断异常、录像读取异常、录像导出文件中断、磁盘容量低于阈值异常、磁盘异常
 	// 	for exception := range exceptionChannel {

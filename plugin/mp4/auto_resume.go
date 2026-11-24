@@ -220,11 +220,11 @@ func (t *autoResumeTask) Tick(any) {
 		// gorm 对 nil DB 会 panic；没有数据库也无从判断段数，保留条目靠超时兜底。
 		collect = nil
 	}
-	// 队列是每插件实例一个（重启会造新插件、旧队列已 dispose）：读 p.mergeQueue
-	// 与 Start 的写入之间靠「autoResumeTask 在本字段赋值之后才注册/启动」建立
-	// happens-before。队列注册被拒时为 nil，tick 会保留条目到 deadline 再告警。
+	// 队列是每插件实例一个（重启会造新插件、旧队列已 dispose）。字段是
+	// atomic.Pointer：Start 写、本 Tick 读，不依赖注册顺序建立 happens-before。
+	// 队列注册被拒时为 nil，tick 会保留条目到 deadline 再告警。
 	var enqueue func(mergeRequest)
-	if q := t.plugin.mergeQueue; q != nil {
+	if q := t.plugin.mergeQueue.Load(); q != nil {
 		enqueue = q.Enqueue
 	}
 	t.plugin.tickPendingMerges(time.Now(), collect, enqueue)
@@ -237,13 +237,9 @@ func (p *MP4Plugin) registerResumeIntent(streamPath string, conf config.Record) 
 	if !p.RecordConfig.AutoResume.Enable || duration <= 0 {
 		return
 	}
-	// 新会话取代旧会话：旧意图留下的待合并条目窗口下界是上一场录制，必须失效，
-	// 否则旧条目会把本场已定稿的段一并收集、拼进上一场的文件并删除它们的行与
-	// 对象（跨会话合并）。删除发生在 put 之前，不依赖两表之间的锁顺序。
-	if p.pendingMerges.remove(streamPath) {
-		p.Debug("segment merge: dropped stale pending merge for new recording session",
-			"streamPath", streamPath)
-	}
+	// 这里不清理同 streamPath 的待合并条目：每场录制有各自的 [since, until]
+	// 窗口，旧条目不会收集到本场的段；而「时长到期/显式 stop 后立刻开下一场」
+	// 时旧条目往往刚登记（最后一段还在定稿），删除会静默吞掉上一场的合并机会。
 	now := time.Now()
 	it := &resumeIntent{
 		streamPath: streamPath,

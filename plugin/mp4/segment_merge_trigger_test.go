@@ -168,30 +168,116 @@ func TestOnRecordTaskStoppedRegistersPendingMerge(t *testing.T) {
 		t.Fatalf("pending merge = %+v, want since=%v expected=%d", e, it.since, it.segments.Load())
 	}
 
-	// 第二次通知（如 StopRecord 之后再来一次通用 stop）不得重新登记。
-	if !p.pendingMerges.remove("live/a") {
-		t.Fatal("pending merge entry missing before second hook call")
-	}
+	// 第二次通知（如 StopRecord 之后再来一次通用 stop）不得重新登记：
+	// 意图已被 take 取走，重复调用不产生第二条条目。
 	p.OnRecordTaskStopped("live/a")
-	if n := len(p.pendingMerges.snapshot()); n != 0 {
-		t.Fatalf("repeat hook re-registered pending merge: %d", n)
+	if n := len(p.pendingMerges.snapshot()); n != 1 {
+		t.Fatalf("repeat hook registered another pending merge: %d", n)
 	}
 }
 
-// TestRegisterResumeIntentDropsStalePendingMerge 钉住 S1：新录制会话开始时必须让
-// 同流的旧待合并条目失效，否则旧条目（窗口下界是上一场）会把本场已定稿的段一并
-// 收集、拼进上一场的文件并删除它们的行与对象。其它流的条目不受影响。
-func TestRegisterResumeIntentDropsStalePendingMerge(t *testing.T) {
+// TestRegisterResumeIntentKeepsPreviousSessionPendingMerge 钉住 N-1：上一场的待合并
+// 条目在新会话开始时必须保留——每场录制有各自的 [since, until] 窗口，旧条目本来
+// 就收集不到本场的段；而「时长到期/显式 stop 后立刻开下一场」是常态，删除会让
+// 上一场的合并永久丢失。第一条目最终仍按自己的窗口入队。
+func TestRegisterResumeIntentKeepsPreviousSessionPendingMerge(t *testing.T) {
 	p := newPendingMergeTestPlugin()
 	now := time.Now()
-	p.pendingMerges.put(pendingMerge{streamPath: "live/a", since: now.Add(-time.Hour), until: now.Add(-30 * time.Minute), expected: 2, deadline: now.Add(time.Minute)})
-	p.pendingMerges.put(pendingMerge{streamPath: "live/other", since: now.Add(-time.Hour), until: now.Add(-30 * time.Minute), expected: 2, deadline: now.Add(time.Minute)})
+	since1 := now.Add(-time.Hour)
+	until1 := now.Add(-30 * time.Minute)
+	p.pendingMerges.put(pendingMerge{
+		streamPath: "live/a", since: since1, until: until1, expected: 2,
+		deadline: now.Add(10 * time.Minute),
+	})
 
+	// 第二场立刻开始：不得删除第一场的条目。
 	p.registerResumeIntent("live/a", config.Record{FilePath: ".", Duration: time.Minute})
-
 	entries := p.pendingMerges.snapshot()
-	if len(entries) != 1 || entries[0].streamPath != "live/other" {
-		t.Fatalf("pending entries = %+v, want only live/other (stale live/a must be dropped)", entries)
+	if len(entries) != 1 || !entries[0].since.Equal(since1) || !entries[0].until.Equal(until1) {
+		t.Fatalf("pending entries = %+v, want the previous session entry preserved", entries)
+	}
+
+	var enqueued []mergeRequest
+	p.tickPendingMerges(now,
+		func(_ *gorm.DB, streamPath string, since, until time.Time, _ int) ([]m7s.RecordStream, error) {
+			if streamPath != "live/a" || !since.Equal(since1) || !until.Equal(until1) {
+				t.Fatalf("collect window = [%v, %v], want [%v, %v]", since, until, since1, until1)
+			}
+			return emptySegments(2), nil
+		},
+		func(req mergeRequest) { enqueued = append(enqueued, req) },
+	)
+	if len(enqueued) != 1 || !enqueued[0].since.Equal(since1) || !enqueued[0].until.Equal(until1) {
+		t.Fatalf("enqueued = %+v, want the previous session merged", enqueued)
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("entry left after enqueue: %d", n)
+	}
+}
+
+// TestPendingMergeExpiredSessionDoesNotAffectNewSession 钉住 N-1 的第二半：第一场
+// 条目到期被删除时，同流第二场的条目必须原样保留、按自己的窗口入队。
+func TestPendingMergeExpiredSessionDoesNotAffectNewSession(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	now := time.Now()
+	// 第一场：已过 deadline，窗口内只有 1 段 → 本轮放弃并删除。
+	p.pendingMerges.put(pendingMerge{
+		streamPath: "live/a", since: now.Add(-2 * time.Hour), until: now.Add(-90 * time.Minute),
+		expected: 2, deadline: now.Add(-time.Minute),
+	})
+	// 第二场：未到期，窗口内有 2 段。
+	since2 := now.Add(-time.Minute)
+	p.pendingMerges.put(pendingMerge{
+		streamPath: "live/a", since: since2, until: now, expected: 2,
+		deadline: now.Add(10 * time.Minute),
+	})
+
+	var enqueued []mergeRequest
+	p.tickPendingMerges(now,
+		func(_ *gorm.DB, _ string, since, _ time.Time, _ int) ([]m7s.RecordStream, error) {
+			if since.Equal(since2) {
+				return emptySegments(2), nil
+			}
+			return emptySegments(1), nil
+		},
+		func(req mergeRequest) { enqueued = append(enqueued, req) },
+	)
+
+	if len(enqueued) != 1 || !enqueued[0].since.Equal(since2) {
+		t.Fatalf("enqueued = %+v, want only the new session (expired old session must not leak)", enqueued)
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("entries left = %d, want 0", n)
+	}
+}
+
+// TestPendingMergeStoreCapsEntriesPerStream 钉住单流条目上限：超过上限时丢弃最旧
+// 的条目（防止 Tick 长期无法处理时单路流无界堆积），保留最新的。
+func TestPendingMergeStoreCapsEntriesPerStream(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	now := time.Now()
+	for i := 0; i < maxPendingMergesPerStream+1; i++ {
+		it := newTestResumeIntent("live/a", now.Add(time.Duration(i)*time.Minute), 2)
+		p.trackPendingMerge(it)
+	}
+	entries := p.pendingMerges.snapshot()
+	if len(entries) != maxPendingMergesPerStream {
+		t.Fatalf("entries = %d, want %d (per-stream cap)", len(entries), maxPendingMergesPerStream)
+	}
+	oldest, newest := entries[0].since, entries[0].since
+	for _, e := range entries {
+		if e.since.Before(oldest) {
+			oldest = e.since
+		}
+		if e.since.After(newest) {
+			newest = e.since
+		}
+	}
+	if want := now.Add(time.Minute); !oldest.Equal(want) {
+		t.Fatalf("oldest kept since = %v, want %v (the first entry must be dropped)", oldest, want)
+	}
+	if want := now.Add(time.Duration(maxPendingMergesPerStream) * time.Minute); !newest.Equal(want) {
+		t.Fatalf("newest kept since = %v, want %v", newest, want)
 	}
 }
 
@@ -370,38 +456,34 @@ func TestTickPendingMerges(t *testing.T) {
 		}
 	})
 
-	t.Run("处理期间条目被新会话替换 -> 不入队、不删新条目（S3）", func(t *testing.T) {
+	t.Run("处理期间条目被删除 -> 不入队（S3）", func(t *testing.T) {
 		p := newPendingMergeTestPlugin()
 		p.pendingMerges.put(newEntry(now.Add(10*time.Minute), 2))
+		entry := assertPendingMerge(t, p)
 
-		replacementSince := now.Add(-time.Minute)
 		var enqueued []mergeRequest
 		p.tickPendingMerges(now,
-			func(_ *gorm.DB, streamPath string, _, _ time.Time, _ int) ([]m7s.RecordStream, error) {
-				// 处理期间新会话开录并结束，登记了同名新条目。
-				p.pendingMerges.put(pendingMerge{
-					streamPath: streamPath, since: replacementSince, until: now,
-					expected: 5, deadline: now.Add(10 * time.Minute),
-				})
+			func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
+				// 处理期间条目被另一条路径处理（如并发的 StopRecord）删除。
+				p.pendingMerges.removeIf(entry.streamPath, entry.gen)
 				return emptySegments(2), nil
 			},
 			func(req mergeRequest) { enqueued = append(enqueued, req) },
 		)
 
 		if len(enqueued) != 0 {
-			t.Fatalf("enqueued = %v, want none (stale entry must not be enqueued)", enqueued)
+			t.Fatalf("enqueued = %v, want none (deleted entry must not be enqueued)", enqueued)
 		}
-		e := assertPendingMerge(t, p)
-		if e.expected != 5 || !e.since.Equal(replacementSince) {
-			t.Fatalf("new entry damaged by stale tick: %+v", e)
+		if n := len(p.pendingMerges.snapshot()); n != 0 {
+			t.Fatalf("entries = %d, want 0", n)
 		}
 	})
 
-	t.Run("入队期间条目被替换 -> 保留新条目（S3）", func(t *testing.T) {
+	t.Run("入队期间同流另一场登记 -> 只删自己，保留另一场（S3）", func(t *testing.T) {
 		p := newPendingMergeTestPlugin()
 		p.pendingMerges.put(newEntry(now.Add(10*time.Minute), 2))
 
-		replacementSince := now.Add(-time.Minute)
+		newerSince := now.Add(-time.Minute)
 		var enqueued []mergeRequest
 		p.tickPendingMerges(now,
 			func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
@@ -409,9 +491,9 @@ func TestTickPendingMerges(t *testing.T) {
 			},
 			func(req mergeRequest) {
 				enqueued = append(enqueued, req)
-				// 入队期间新会话登记了同名条目：旧代次的删除不能碰它。
+				// 入队期间同流另一场录制结束、登记了新条目：按代次删除不能碰它。
 				p.pendingMerges.put(pendingMerge{
-					streamPath: req.streamPath, since: replacementSince, until: now,
+					streamPath: req.streamPath, since: newerSince, until: now,
 					expected: 5, deadline: now.Add(10 * time.Minute),
 				})
 			},
@@ -421,8 +503,8 @@ func TestTickPendingMerges(t *testing.T) {
 			t.Fatalf("enqueued = %v, want 1", enqueued)
 		}
 		e := assertPendingMerge(t, p)
-		if e.expected != 5 || !e.since.Equal(replacementSince) {
-			t.Fatalf("new entry deleted or damaged by stale removal: %+v", e)
+		if e.expected != 5 || !e.since.Equal(newerSince) {
+			t.Fatalf("newer entry deleted or damaged by stale removal: %+v", e)
 		}
 	})
 }
@@ -461,6 +543,83 @@ func TestTickPendingMergesUntilExcludesNewSessionSegments(t *testing.T) {
 		t.Fatalf("enqueued = %v, want none（新会话的段不得进入旧会话的合并窗口）", enqueued)
 	}
 	assertPendingMerge(t, p) // 窗口内只有 1 段：保留等待
+}
+
+// TestTickPendingMergesMultipleSessionsPerStream 钉住 N-1 的处理语义：同一
+// streamPath 的多场录制条目各自独立处理、按 until 升序（先结束先合并）；同一轮
+// 内每条都可入队，互不吞并（并发由真实队列的 streamPath 去重兜底）。
+func TestTickPendingMergesMultipleSessionsPerStream(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	now := time.Now()
+	older := pendingMerge{
+		streamPath: "live/a", since: now.Add(-2 * time.Hour), until: now.Add(-90 * time.Minute),
+		expected: 2, deadline: now.Add(10 * time.Minute),
+	}
+	newer := pendingMerge{
+		streamPath: "live/a", since: now.Add(-time.Minute), until: now,
+		expected: 2, deadline: now.Add(10 * time.Minute),
+	}
+	// 故意反序登记：tick 必须按 until 升序而不是登记顺序处理。
+	p.pendingMerges.put(newer)
+	p.pendingMerges.put(older)
+
+	var enqueued []mergeRequest
+	p.tickPendingMerges(now,
+		func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
+			return emptySegments(2), nil
+		},
+		func(req mergeRequest) { enqueued = append(enqueued, req) },
+	)
+
+	if len(enqueued) != 2 {
+		t.Fatalf("enqueued = %d, want 2 (both sessions)", len(enqueued))
+	}
+	if !enqueued[0].until.Equal(older.until) || !enqueued[1].until.Equal(newer.until) {
+		t.Fatalf("enqueue order = [%v, %v], want until ascending", enqueued[0].until, enqueued[1].until)
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("entries left = %d, want 0", n)
+	}
+}
+
+// TestTickPendingMergesKeepsEntryWhileQueueBusy 钉住 N-1 的「被拒时保留到
+// deadline」：同流已有合并在进行时不得删除条目（入队结果无法回传，删除等于静默
+// 丢失这一场合并），等合并结束后的下一轮再入队。
+func TestTickPendingMergesKeepsEntryWhileQueueBusy(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	now := time.Now()
+
+	q := &SegmentMergeQueue{plugin: p}
+	inflight := &SegmentMergeTask{streamPath: "live/a"}
+	q.inflight.Store("live/a", inflight)
+	p.mergeQueue.Store(q)
+
+	p.pendingMerges.put(pendingMerge{
+		streamPath: "live/a", since: now.Add(-time.Minute), until: now, expected: 2,
+		deadline: now.Add(10 * time.Minute),
+	})
+
+	var enqueued int
+	collect := func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
+		return emptySegments(2), nil
+	}
+	p.tickPendingMerges(now, collect, func(mergeRequest) { enqueued++ })
+	if enqueued != 0 {
+		t.Fatalf("enqueued while queue busy = %d, want 0", enqueued)
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 1 {
+		t.Fatalf("entries = %d, want 1 (busy queue must keep the entry)", n)
+	}
+
+	// 合并结束、槽位释放 -> 下一轮入队。
+	q.inflight.Delete("live/a")
+	p.tickPendingMerges(now, collect, func(mergeRequest) { enqueued++ })
+	if enqueued != 1 {
+		t.Fatalf("enqueued after merge finished = %d, want 1", enqueued)
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("entries left = %d, want 0", n)
+	}
 }
 
 // TestTickPendingMergesMergeDisabled 钉住 Merge.Enable=false 时既不登记也不入队。
@@ -515,9 +674,16 @@ func TestPendingMergeConcurrentSegmentCount(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	e := assertPendingMerge(t, p)
-	if e.expected < 2 {
-		t.Fatalf("expected = %d, want at least 2", e.expected)
+	// 同一意图反复登记会被单流上限收敛（保留最新 8 条），这里只关心跨 goroutine
+	// 读写不报 -race、且 expected 不小于 2。
+	entries := p.pendingMerges.snapshot()
+	if len(entries) != maxPendingMergesPerStream {
+		t.Fatalf("entries = %d, want %d (per-stream cap)", len(entries), maxPendingMergesPerStream)
+	}
+	for _, e := range entries {
+		if e.expected < 2 {
+			t.Fatalf("expected = %d, want at least 2", e.expected)
+		}
 	}
 }
 
@@ -570,6 +736,12 @@ func TestTickPendingMergesWaitsForActiveRecording(t *testing.T) {
 	if n := len(p.pendingMerges.snapshot()); n != 1 {
 		t.Fatalf("entry count = %d, want 1 (active recording must keep it)", n)
 	}
+	// 清掉未到期条目，再用同流已到期条目验证 deadline 优先（多条目并存语义下
+	// 两次 put 会同时存在，必须先移除前者）。
+	unexpired := assertPendingMerge(t, p)
+	if !p.pendingMerges.removeIf(unexpired.streamPath, unexpired.gen) {
+		t.Fatal("failed to clear the unexpired entry")
+	}
 
 	// 已过 deadline：deadline 优先于活跃状态，按已有段合并。
 	p.pendingMerges.put(pendingMerge{
@@ -619,6 +791,8 @@ func TestAutoResumeTickRunsPendingMergeRetry(t *testing.T) {
 // ErrRestart 语义）会造新的插件实例，合并队列必须每实例一个并真的能接纳任务。
 // 退回包级共享实例时，第二个生命周期的 AddTask 会被 gotask 拒绝（已 dispose 的
 // 任务 stopOnce 不重置），Enqueue 永久失败而待合并条目已被删除 → 合并静默失效。
+// 探针必须走真实 q.Work.AddTask + m7s.AddTaskRejected（注入 q.addTask 会绕过
+// 失效点，用例就失去意义）。
 //
 // 本用例不纳入 -race 门禁（测试名不匹配该门禁；它是靠 dispose 第一个生命周期的
 // Work 来复现的，而 gotask v1.0.5 在 Work 最后一个子任务 dispose 时存在已知的
@@ -651,21 +825,19 @@ func TestSegmentMergeQueueSurvivesRestart(t *testing.T) {
 	}
 	assertQueueAccepts := func(t *testing.T, p *MP4Plugin) {
 		t.Helper()
-		q := p.mergeQueue
+		q := p.mergeQueue.Load()
 		if q == nil {
 			t.Fatal("merge queue not registered for this plugin lifecycle")
 		}
-		// 注入收集/入队钩子：不依赖 DB 与存储，只验证队列本身还能接纳任务。
-		var accepted int
-		q.collect = func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
-			return mergeableTestSegments(), nil
+		// 真实注册探针：必须走队列自己的 Work.AddTask + m7s.AddTaskRejected。
+		// 注入 q.addTask 会绕过这两步，而 I-1 的失效点正是「Work 已被上个生命周期
+		// dispose，新 AddTask 被同步拒绝」——只有真实 AddTask 能复现。
+		// 用一个常驻空任务（无 Start/Run，停住子任务表）作为探针。
+		var keeper task.Task
+		child := q.Work.AddTask(&keeper)
+		if rejected, reason := m7s.AddTaskRejected(&q.Work, child); rejected {
+			t.Fatalf("merge queue rejected a real child task: %v", reason)
 		}
-		q.addTask = func(*SegmentMergeTask) { accepted++ }
-		q.Enqueue(mergeRequest{streamPath: "live/a", since: time.Now().Add(-time.Minute)})
-		if accepted != 1 {
-			t.Fatalf("enqueue accepted = %d, want 1 (merge queue must still work after restart)", accepted)
-		}
-		q.inflight.Delete("live/a") // 允许下一次入队重新占用去重槽位
 	}
 
 	p1, stop1 := startLifecycle(t)

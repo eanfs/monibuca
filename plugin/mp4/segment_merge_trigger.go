@@ -1,6 +1,7 @@
 package plugin_mp4
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -22,14 +23,20 @@ import (
 //
 // 每个条目的段收集窗口是 [since, until]：since 是意图起点，until 是意图被删除的
 // 时刻。没有上界时，旧会话的条目会把新会话已定稿的段一并收集、拼进旧文件并删除
-// 它们的行与对象（跨会话合并），所以 registerResumeIntent 还会主动让旧条目失效。
+// 它们的行与对象（跨会话合并）。上界已经足够隔离会话，因此同一 streamPath 允许
+// 并存多个条目：新会话开始时不删除旧条目，否则「时长到期/显式 stop 后立刻开下一
+// 场」（其-server 的常态）会把上一场尚未处理的合并静默吞掉。tick 按 until 升序
+// 逐条处理；同流并发由合并队列自己的 streamPath 去重兜底。
 
 // pendingMerge 是一个待重试的合并请求。
 type pendingMerge struct {
 	streamPath string
 	// since 是本次录制意图的起点（绝对时间），作为段收集窗口的下界。
 	since time.Time
-	// until 是本次录制意图被删除的时刻，作为段收集窗口的上界。
+	// until 是本次录制意图被删除的时刻，作为段收集窗口的上界。已知窄场景：
+	// 开片时 DB 入库失败、由延迟闭包以 INSERT 补写时，created_at 是补写时刻而非
+	// 开片时刻，可能晚于 until，导致该段被自己的窗口排除（仅此场景，且需要
+	// 开片入库失败 + 对象存储延迟写库同时发生）。
 	until time.Time
 	// expected 是期望段数（= max(resumeIntent.segments, 2)，首段计入）。达到该
 	// 段数说明本次意图的所有段都已定稿；不足 2 段本身就没有可合并的内容。
@@ -38,90 +45,105 @@ type pendingMerge struct {
 	deadline time.Time
 	// lastCount 是上一轮收集到的段数，仅在段数变化时记一条 Debug。
 	lastCount int
-	// gen 是 store 分配的单调递增代次。快照 → 决策 → 删除期间条目可能被同
-	// streamPath 的新条目替换，删除/更新必须比对代次，否则会误删新条目或把新
-	// 条目的段数写坏。
+	// gen 是 store 分配的单调递增代次。快照 → 决策 → 删除期间该条目可能已被
+	// 删除（同流的其它条目不受影响），删除/更新必须比对代次，否则会后续条目
+	// 的段数写坏或误删。
 	gen uint64
 }
 
+// maxPendingMergesPerStream 限制同一 streamPath 的待合并条目数。正常最多一两场
+// （上一场还没处理完、下一场又结束）；达到上限说明 Tick 长期无法处理（DB 持续
+// 故障 / 合并队列长期被拒），保留最新的、丢弃最旧的，避免单路流无界堆积。
+const maxPendingMergesPerStream = 8
+
 // pendingMergeStore 是按 streamPath 索引的待合并表（并发安全、零值可用）。
+// 同一 streamPath 允许并存多个条目：每场录制有各自的 [since, until] 窗口，
+// 新会话不得吞掉上一场尚未处理的条目。
 // 写入来自 HTTP API（StopRecord）与看护 Tick（giveUp），读取/更新只在看护 Tick
 // 的 goroutine 上。snapshot 返回值副本，调用方无需持锁决策；对条目的删除/更新
 // 一律带 gen 比对（CompareAndDelete 语义）。
 type pendingMergeStore struct {
 	mu      sync.Mutex
-	m       map[string]*pendingMerge
+	m       map[string][]*pendingMerge
 	nextGen uint64
 }
 
-// put 登记/覆盖条目并分配代次。同 streamPath 的旧条目被新会话取代时，旧代次的
-// 决策结果不会删掉新条目（见 removeIf / noteCount）。
-func (s *pendingMergeStore) put(e pendingMerge) {
+// put 追加条目并分配代次，返回因超过单流上限被丢弃的最旧条目（可能为 nil）。
+// 追加顺序即登记顺序（约等于 until 升序）；tick 会再按 until 显式排序。
+func (s *pendingMergeStore) put(e pendingMerge) (dropped *pendingMerge) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.m == nil {
-		s.m = make(map[string]*pendingMerge)
+		s.m = make(map[string][]*pendingMerge)
+	}
+	list := s.m[e.streamPath]
+	if len(list) >= maxPendingMergesPerStream {
+		dropped = list[0]
+		list = append([]*pendingMerge(nil), list[1:]...)
 	}
 	s.nextGen++
 	e.gen = s.nextGen
-	s.m[e.streamPath] = &e
+	s.m[e.streamPath] = append(list, &e)
+	return dropped
 }
 
 func (s *pendingMergeStore) snapshot() []pendingMerge {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.m) == 0 {
-		return nil
-	}
-	out := make([]pendingMerge, 0, len(s.m))
-	for _, e := range s.m {
-		out = append(out, *e)
+	var out []pendingMerge
+	for _, list := range s.m {
+		for _, e := range list {
+			out = append(out, *e)
+		}
 	}
 	return out
 }
 
-// remove 按 streamPath 删除条目，返回是否确实删除。用于「新会话取代旧会话」
-// 这类明确要整体失效的场景；tick 自己必须用 removeIf 比对代次。
-func (s *pendingMergeStore) remove(streamPath string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.m[streamPath]; !ok {
-		return false
+// findLocked 返回该 streamPath 下代次匹配的条目下标，-1 表示不存在。
+// 调用方必须持有 s.mu。
+func (s *pendingMergeStore) findLocked(streamPath string, gen uint64) int {
+	for i, e := range s.m[streamPath] {
+		if e.gen == gen {
+			return i
+		}
 	}
-	delete(s.m, streamPath)
-	return true
+	return -1
 }
 
-// has 报告该代次条目是否仍是当前条目。
+// has 报告该代次条目是否仍存在。
 func (s *pendingMergeStore) has(streamPath string, gen uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, ok := s.m[streamPath]
-	return ok && e.gen == gen
+	return s.findLocked(streamPath, gen) >= 0
 }
 
-// removeIf 只删除代次相同的条目，返回是否删除。代次不同说明条目已被新会话替换，
-// 调用方不得入队、更不得删除新条目。
+// removeIf 只删除代次相同的条目，返回是否删除。代次不同说明它是另一场录制的
+// 条目（可能同 streamPath），调用方不得入队、更不得删除它。
 func (s *pendingMergeStore) removeIf(streamPath string, gen uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, ok := s.m[streamPath]
-	if !ok || e.gen != gen {
+	list := s.m[streamPath]
+	i := s.findLocked(streamPath, gen)
+	if i < 0 {
 		return false
 	}
-	delete(s.m, streamPath)
+	if len(list) == 1 {
+		delete(s.m, streamPath)
+	} else {
+		s.m[streamPath] = append(list[:i], list[i+1:]...)
+	}
 	return true
 }
 
-// noteCount 记录本轮收集到的段数，返回上一轮的值；ok=false 表示条目已被删除
-// 或已被新条目替换（代次不同）。
+// noteCount 记录本轮收集到的段数，返回上一轮的值；ok=false 表示条目已被删除。
 func (s *pendingMergeStore) noteCount(streamPath string, gen uint64, n int) (prev int, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, ok := s.m[streamPath]
-	if !ok || e.gen != gen {
+	i := s.findLocked(streamPath, gen)
+	if i < 0 {
 		return 0, false
 	}
+	e := s.m[streamPath][i]
 	prev = e.lastCount
 	e.lastCount = n
 	return prev, true
@@ -152,19 +174,28 @@ func (p *MP4Plugin) trackPendingMerge(it *resumeIntent) {
 	segments := int(it.segments.Load())
 	expected := max(segments, 2)
 	now := time.Now()
-	p.pendingMerges.put(pendingMerge{
+	dropped := p.pendingMerges.put(pendingMerge{
 		streamPath: it.streamPath,
 		since:      it.since,
 		until:      now,
 		expected:   expected,
 		deadline:   now.Add(merge.SettleTimeout),
 	})
+	if dropped != nil {
+		p.Warn("segment merge: too many pending merges for stream, dropped oldest",
+			"streamPath", dropped.streamPath, "since", dropped.since, "until", dropped.until,
+			"limit", maxPendingMergesPerStream)
+	}
 	p.Info("segment merge pending: waiting for the last segment to settle",
 		"streamPath", it.streamPath, "segments", segments, "expected", expected,
 		"settleTimeout", merge.SettleTimeout)
 }
 
 // tickPendingMerges 是待合并表的一轮重试；依赖以参数注入，便于单测。
+//
+// 同一 streamPath 可并存多场录制的条目，按 until 升序处理（先结束的会话先合并，
+// 保证合并在时间上连续；并发由队列的 streamPath 去重兜底）。每个条目独立判定，
+// 一个条目删除/入队不影响同流的其它条目。
 //
 // deadline 是每个条目的绝对上限，判断放在最前面：到期即按策略入队或放弃并删除，
 // 不受「录制仍活跃」或 collect 出错影响——否则该流长期活跃 / DB 持续故障时条目
@@ -184,6 +215,20 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 	if len(entries) == 0 {
 		return
 	}
+	// snapshot 按 map 遍历返回，顺序不定；显式按窗口上界排序（同 until 时按
+	// 代次，保证结果可复现）。
+	slices.SortStableFunc(entries, func(a, b pendingMerge) int {
+		if c := a.until.Compare(b.until); c != 0 {
+			return c
+		}
+		switch {
+		case a.gen < b.gen:
+			return -1
+		case a.gen > b.gen:
+			return 1
+		}
+		return 0
+	})
 	limit := p.pendingMergeLimit()
 	for _, e := range entries {
 		expired := !now.Before(e.deadline)
@@ -239,37 +284,59 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 	}
 }
 
-// enqueuePendingMerge 按「核对代次 → 入队 → 按代次删除」的顺序收尾。
+// enqueuePendingMerge 按「核对代次 → 队列空闲 → 入队 → 按代次删除」的顺序收尾。
 //
-// 先核对：条目在 collect 期间可能已被同 streamPath 的新条目替换，此时旧条目的
-// since/until 已失效，不能入队。
+// 先核对：条目在 collect 期间可能已被删除（另一条路径已处理/放弃），此时不能再
+// 入队。
+// 再判队列空闲：同流已有合并在进行时，队列会拒绝本次请求，而入队结果无法回传，
+// 删除条目就等于静默丢失这一场合并；此时保留条目，等合并完成后的下一轮再试
+// （队列的 inflight 由任务退出 defer / OnDispose 保证释放）。测试注入 enqueue
+// 且未注册队列时无此判据，同批多个条目会依次入队（由真实队列的去重兜底）。
 // 后删除：入队本身是同步的（Enqueue 内部再收集一次），删除放在其后才不会出现
-// 「条目已删、入队失败」。入队被 Enqueue 内部拒绝（同流正在合并 / 超出段数上限 /
-// shouldMerge 为假）时不做重试——这些都不是暂时性失败，交给后续会话或 deadline
-// 兜底，仅在同代次条目仍存在时记 Debug。
+// 「条目已删、入队失败」。入队被 Enqueue 内部拒绝（超出段数上限 / shouldMerge
+// 为假）时不做重试——这些都不是暂时性失败，仅记 Debug。
 func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(mergeRequest)) {
 	if !p.pendingMerges.has(e.streamPath, e.gen) {
-		p.Debug("segment merge: pending entry replaced before enqueue, skipping",
+		p.Debug("segment merge: pending entry removed before enqueue, skipping",
 			"streamPath", e.streamPath, "expected", e.expected)
 		return
 	}
+	if p.mergeQueueBusy(e.streamPath) {
+		p.Debug("segment merge: same stream still merging, keeping pending entry",
+			"streamPath", e.streamPath, "since", e.since, "until", e.until)
+		return
+	}
 	p.Info("segment merge enqueued from pending table",
-		"streamPath", e.streamPath, "segments", count, "expected", e.expected)
+		"streamPath", e.streamPath, "segments", count, "expected", e.expected,
+		"since", e.since, "until", e.until)
 	enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until})
 	if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
-		// 入队期间条目被替换：新条目属于新会话，保留它。
-		p.Debug("segment merge: pending entry replaced during enqueue, kept new entry",
+		// 入队期间条目已被删除（例如并发的 StopRecord 路径处理过）：只记 Debug，
+		// 同流的其它条目不受影响。
+		p.Debug("segment merge: pending entry removed during enqueue",
 			"streamPath", e.streamPath)
 	}
+}
+
+// mergeQueueBusy 报告合并队列是否已有同一 streamPath 的合并在进行。
+// 队列未注册（nil）时按空闲处理：调用方随后会因 enqueue 为 nil 走别的分支。
+func (p *MP4Plugin) mergeQueueBusy(streamPath string) bool {
+	q := p.mergeQueue.Load()
+	if q == nil {
+		return false
+	}
+	_, busy := q.inflight.Load(streamPath)
+	return busy
 }
 
 // pendingMergeLimit 返回段收集上限，语义与 SegmentMergeQueue.segmentLimit 一致：
 // 配置的 MaxSegments（>0）与硬上限取较小值；队列未注册时返回 0（不限）。
 func (p *MP4Plugin) pendingMergeLimit() int {
-	if p.mergeQueue == nil {
+	q := p.mergeQueue.Load()
+	if q == nil {
 		return 0
 	}
-	return p.mergeQueue.segmentLimit()
+	return q.segmentLimit()
 }
 
 // startSegmentMergeQueue 在插件 Start 内为本次生命周期注册合并队列。
@@ -278,17 +345,20 @@ func (p *MP4Plugin) pendingMergeLimit() int {
 // 重置已 dispose 任务的 stopOnce，复用包级实例会让新 Start 的 AddTask 被拒绝，
 // 之后所有入队静默失效——而待合并条目此时已被删除，合并机会就此丢失。
 //
-// AddTask 依赖插件自己的 Work 已启动，因此只能在 Start 内调用（与 autoResumeTask
-// 相同）。被拒时清空字段并记 Error，tick 会保留条目到 deadline 再告警，不静默。
+// AddTask 依赖插件自己的 Work 已启动，因此只能在 Start 内调用，且必须在看护 Tick
+// （autoResumeTask）注册之前完成：tick 在子任务启动时即刻运行，队列字段要先行
+// 可见。字段本身是 atomic.Pointer（见 MP4Plugin.mergeQueue），不依赖注册顺序
+// 建立 happens-before，这里排序只是为了首轮 tick 就能看到队列。
+// 被拒时不写字段并记 Error，tick 会保留条目到 deadline 再告警，不静默。
 func (p *MP4Plugin) startSegmentMergeQueue() {
 	q := &SegmentMergeQueue{
 		plugin: p,
 		runner: ffmpegRunner{path: p.RecordConfig.AutoResume.Merge.FFmpegPath},
 	}
-	p.mergeQueue = q
 	child := p.AddTask(q)
 	if rejected, reason := m7s.AddTaskRejected(p, child); rejected {
-		p.mergeQueue = nil
 		p.Error("segment merge queue rejected by plugin", "reason", reason)
+		return
 	}
+	p.mergeQueue.Store(q)
 }

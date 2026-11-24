@@ -28,7 +28,9 @@ type mergeRequest struct {
 	since time.Time
 	// until 是本次录制意图被删除的时刻，作为段收集窗口的上界；零值表示无上界。
 	// 没有上界时，旧会话的待合并条目会把新会话已定稿的段一并收集、拼进旧文件并
-	// 删除它们的行与对象（跨会话合并，数据归属错乱）。
+	// 删除它们的行与对象（跨会话合并，数据归属错乱）。已知窄场景：开片入库失败、
+	// 由延迟闭包以 INSERT 补写时 created_at 是补写时刻而非开片时刻，可能晚于
+	// until，使该段被自己的窗口排除（仅此路径）。
 	until time.Time
 }
 
@@ -262,7 +264,9 @@ func (t *SegmentMergeTask) Go() error {
 		if len(t.segments) > 0 {
 			filePath = t.segments[0].FilePath
 		}
-		t.Error("segment merge failed", "streamPath", t.streamPath, "segments", len(t.segments), "error", err)
+		t.Error("segment merge failed",
+			"streamPath", t.streamPath, "segments", len(t.segments),
+			"since", t.since, "until", t.until, "error", err)
 		m7s.RaiseUploadAlarm(t.queue.pluginDB(), config.AlarmStorageException,
 			"segment merge failed", t.streamPath, filePath, err.Error())
 	}
