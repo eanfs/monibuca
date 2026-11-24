@@ -887,7 +887,10 @@ func (p *MP4Plugin) StopRecord(ctx context.Context, req *mp4pb.ReqStopRecord) (r
 	res = &mp4pb.ResponseStopRecord{}
 	// 用户显式停止：先取消自动续录意图，避免停录后又被看护任务拉起。
 	// 放在查找任务之前：即使任务已自然结束（not found 路径）也要清掉意图。
+	// 被取消的意图同时登记待合并：最后一段要等 trailer 重写 + 上传 + 延迟写库
+	// 后才定稿，这里直接入队只会合到 n-1 段。
 	clearedIntent := p.forgetResumeIntent(req.StreamPath)
+	p.trackPendingMerge(clearedIntent)
 	var recordJob *m7s.RecordJob
 	recordJob, _ = p.Server.Records.Find(func(job *m7s.RecordJob) bool {
 		return job.StreamPath == req.StreamPath
@@ -900,7 +903,7 @@ func (p *MP4Plugin) StopRecord(ctx context.Context, req *mp4pb.ReqStopRecord) (r
 		}
 		return
 	}
-	if clearedIntent {
+	if clearedIntent != nil {
 		// 录制已结束（断流后 RecordJob 已 dispose），但自动续录意图仍在：本次
 		// stop 取消了待续录。按成功返回，否则调用方收到 404 却看到流恢复后又被拉起。
 		p.Info("auto resume intent cancelled by stop", "streamPath", req.StreamPath)

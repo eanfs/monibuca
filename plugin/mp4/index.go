@@ -82,11 +82,12 @@ type MP4Plugin struct {
 			Interval    time.Duration `default:"5s" desc:"续录看护的检查间隔"`
 			MaxSegments int           `default:"0" desc:"单个录制最多产生的段数（首段计入），0 表示不限制"`
 			Merge       struct {
-				Enable       bool          `default:"true" desc:"断流续录产生的多段在录制结束后合并为单文件上传"`
-				FFmpegPath   string        `default:"ffmpeg" desc:"ffmpeg 可执行文件路径"`
-				TempDir      string        `desc:"合并临时目录，空则用系统临时目录"`
-				Timeout      time.Duration `default:"30m" desc:"单次合并超时"`
-				KeepSegments bool          `default:"false" desc:"合并成功后是否保留原段对象（排障用）"`
+				Enable        bool          `default:"true" desc:"断流续录产生的多段在录制结束后合并为单文件上传"`
+				FFmpegPath    string        `default:"ffmpeg" desc:"ffmpeg 可执行文件路径"`
+				TempDir       string        `desc:"合并临时目录，空则用系统临时目录"`
+				Timeout       time.Duration `default:"30m" desc:"单次合并超时"`
+				SettleTimeout time.Duration `default:"10m" desc:"等待最后一段定稿的最长时间：录制意图结束后按该窗口重试收集段，超时则按已有段合并（≥2 段）或放弃"`
+				KeepSegments  bool          `default:"false" desc:"合并成功后是否保留原段对象（排障用）"`
 			} `desc:"多段合并配置"`
 		} `desc:"录制断流自动恢复配置"`
 	} `yaml:"record" desc:"录像配置"`
@@ -103,6 +104,10 @@ type MP4Plugin struct {
 	// resumeStore 保存可自动续录的录制意图（mp4.record.autoresume）。
 	// 零值可用；仅在 AutoResume.Enable 时被写入。
 	resumeStore autoResumeStore
+
+	// pendingMerges 保存「录制意图已结束、最后一段尚未定稿」的待合并条目，
+	// 由续录看护 Tick 周期重试（见 segment_merge_trigger.go）。零值可用。
+	pendingMerges pendingMergeStore
 
 	// storageValidator 是录制存储校验的测试注入点；生产为 nil，走
 	// Server.ValidateRecordingStorage。API 接线测试不启动完整存储子系统，
@@ -124,6 +129,11 @@ const defaultConfig m7s.DefaultYaml = `publish:
 // /download handler 302 到 target;返回 ("", false) 则走本地下载逻辑。
 // 单机部署为 nil。
 var DownloadHook func(streamPath string) (target string, ok bool)
+
+// segmentMergeQueue 是进程级的录制段合并队列，插件 Start 时注册（仅合并开启）。
+// 包级变量是因为续录看护 Tick 与待合并重试需要共用同一个实例：注册到别的零值
+// 实例上，入队会落到「队列未注册」分支永远不执行。
+var segmentMergeQueue SegmentMergeQueue
 
 // var exceptionChannel = make(chan *Exception)
 var _ = m7s.InstallPlugin[MP4Plugin](m7s.PluginMeta{
@@ -271,6 +281,11 @@ func (p *MP4Plugin) Start() (err error) {
 	// 独立于 recoveryTask：前者只管崩溃残留定稿，这里管"流恢复后自动续录"。
 	if p.RecordConfig.AutoResume.Enable {
 		p.AddTask(&autoResumeTask{plugin: p})
+	}
+	// 多段合并队列：与续录看护相邻注册，仅在合并开启时注册（合并关闭时没人
+	// 会登记待合并条目，注册空队列纯属浪费）。
+	if p.RecordConfig.AutoResume.Merge.Enable {
+		p.startSegmentMergeQueue()
 	}
 	// go func() { //处理所有异常，录像中断异常、录像读取异常、录像导出文件中断、磁盘容量低于阈值异常、磁盘异常
 	// 	for exception := range exceptionChannel {
