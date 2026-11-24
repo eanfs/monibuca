@@ -230,9 +230,19 @@ func (t *autoResumeTask) Tick(any) {
 	t.plugin.tickPendingMerges(time.Now(), collect, enqueue)
 }
 
-// registerResumeIntent 在 API 启动录制成功后登记意图。
+// registerResumeIntent 在 API 启动录制成功后登记意图（窗口上界取登记时刻）。
 // 录制参数里的 Duration<=0（无限录制）或未开启 autoResume 时不登记。
 func (p *MP4Plugin) registerResumeIntent(streamPath string, conf config.Record) {
+	p.registerResumeIntentWithCutoff(streamPath, conf, time.Time{})
+}
+
+// registerResumeIntentWithCutoff 与 registerResumeIntent 相同，但为「被本场覆盖的
+// 旧意图」指定待合并窗口上界 cutoff。
+//
+// cutoff 由调用方在**开始本次录制之前**捕获（api.go 在 RecordWithDispose 之前），
+// 因此它早于本场首段的 created_at：旧条目的窗口不会包含新录制已定稿的段，避免
+// 「旧会话合并把新会话的段拼进旧文件并删除其行与对象」。零值回落到登记时刻。
+func (p *MP4Plugin) registerResumeIntentWithCutoff(streamPath string, conf config.Record, cutoff time.Time) {
 	duration := conf.Duration
 	if !p.RecordConfig.AutoResume.Enable || duration <= 0 {
 		return
@@ -243,8 +253,10 @@ func (p *MP4Plugin) registerResumeIntent(streamPath string, conf config.Record) 
 	now := time.Now()
 	// 同流已有旧意图时先为它登记待合并再覆盖：旧意图代表的录制已经结束，
 	// 它的段同样要等最后一段定稿后才能合并，直接覆盖会静默丢掉上一场的合并机会。
+	// until 用调用方在新录制启动前捕获的 cutoff，而不是 now（now 之后本场可能
+	// 已经写入并定稿了段）。
 	if old, ok := p.resumeStore.take(streamPath); ok {
-		p.trackPendingMerge(old)
+		p.trackPendingMergeUntil(old, cutoff)
 	}
 	it := &resumeIntent{
 		streamPath: streamPath,

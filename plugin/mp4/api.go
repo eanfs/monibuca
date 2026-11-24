@@ -866,6 +866,9 @@ func (p *MP4Plugin) StartRecord(ctx context.Context, req *mp4pb.ReqStartRecord) 
 		return nil, err
 	}
 	// 名额所有权移交给录制任务：任务 dispose（含启动失败）时释放一次。
+	// cutoff 必须在录制任务启动前捕获：它用于「覆盖同流旧意图」时旧条目的待合并
+	// 窗口上界，必须早于本场首段的 created_at，否则旧条目会把本场的段拼进旧文件。
+	cutoff := time.Now()
 	job := p.RecordWithDispose(stream, recordConf, nil, release)
 	p.Debug("mp4 record job", "taskPtr", uint64(job.GetTaskPointer()))
 	res.Data = uint64(job.GetTaskPointer())
@@ -875,7 +878,7 @@ func (p *MP4Plugin) StartRecord(ctx context.Context, req *mp4pb.ReqStartRecord) 
 	slotHeld = false
 	// 登记「断流自动续录」意图：仅 mp4.record.autoresume.enable 且指定了
 	// duration 的连续录制生效；duration=0 的无限录制不登记（避免无限续录）。
-	p.registerResumeIntent(req.StreamPath, recordConf)
+	p.registerResumeIntentWithCutoff(req.StreamPath, recordConf, cutoff)
 	return
 }
 

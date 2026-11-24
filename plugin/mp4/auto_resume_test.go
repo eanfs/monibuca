@@ -343,6 +343,54 @@ func TestRegisterResumeIntentTracksReplacedIntent(t *testing.T) {
 	}
 }
 
+// TestRegisterResumeIntentCutoffExcludesNewSegments 钉住验收补丁：覆盖旧意图时
+// 待合并窗口的上界必须是「新录制启动前」捕获的 cutoff，而不是登记时刻；否则
+// 新会话已定稿的段会落进旧窗口，被拼进旧文件并删除其行与对象。
+//
+// 把 cutoff 换回 time.Now()（或不传）→ until 晚于新段 created_at，第一段断言
+// 收集到 1 条而变红。
+func TestRegisterResumeIntentCutoffExcludesNewSegments(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	p := newPendingMergeTestPlugin()
+	p.DB = db
+	old := newTestResumeIntent("live/a", time.Now().Add(-time.Hour), 3)
+	p.resumeStore.put(old)
+
+	cutoff := time.Now()
+	p.registerResumeIntentWithCutoff("live/a", config.Record{FilePath: ".", Duration: time.Minute}, cutoff)
+
+	e := assertPendingMerge(t, p)
+	if !e.until.Equal(cutoff) {
+		t.Fatalf("pending until = %v, want the cutoff %v captured before the new recording", e.until, cutoff)
+	}
+
+	// 新录制在 cutoff 之后开片并定稿一段（created_at 严格晚于 cutoff）。
+	newSeg := m7s.RecordStream{
+		StreamPath: "live/a", FilePath: "live/a-new.mp4", StorageType: "fake", Type: mergeRecordType,
+		StartTime: cutoff.Add(time.Second), EndTime: cutoff.Add(30 * time.Second),
+		CreatedAt: cutoff.Add(time.Second),
+	}
+	if err := db.Create(&newSeg).Error; err != nil {
+		t.Fatalf("insert new-session segment: %v", err)
+	}
+
+	segs, err := collectMergeSegments(db, "live/a", e.since, e.until, 0)
+	if err != nil {
+		t.Fatalf("collect with cutoff: %v", err)
+	}
+	if len(segs) != 0 {
+		t.Fatalf("window [%v, %v] collected %d segments, want 0 (new session must be excluded)", e.since, e.until, len(segs))
+	}
+	// 对照：无上界时能看到该段，证明上面的 0 来自 cutoff 过滤而非数据没写进去。
+	all, err := collectMergeSegments(db, "live/a", e.since, time.Time{}, 0)
+	if err != nil {
+		t.Fatalf("collect without until: %v", err)
+	}
+	if len(all) != 1 || all[0].ID != newSeg.ID {
+		t.Fatalf("segments without upper bound = %+v, want the new session segment", all)
+	}
+}
+
 // TestAutoResumeConfigBinding 钉住 yaml 键 mp4.record.autoresume.{enable,maxwait}
 // 的绑定：默认开启后，现场必须能显式 enable: false 关掉。
 func TestAutoResumeConfigBinding(t *testing.T) {

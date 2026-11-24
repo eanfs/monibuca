@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -341,6 +342,9 @@ func TestMergeTaskRequeuesWhenDBNotCommitted(t *testing.T) {
 	if e.streamPath != "cam/obj" || !e.since.Equal(since) || !e.until.Equal(until) || e.expected != 2 {
 		t.Fatalf("re-queued entry = %+v, want the same window [%v, %v] and expected 2", e, since, until)
 	}
+	if e.retried != 1 {
+		t.Fatalf("re-queued entry retried = %d, want 1", e.retried)
+	}
 	if !e.deadline.After(time.Now()) {
 		t.Fatalf("re-queued deadline = %v, want in the future", e.deadline)
 	}
@@ -356,7 +360,7 @@ func TestMergeTaskRequeuesWhenDBNotCommitted(t *testing.T) {
 	}
 	retry := &SegmentMergeTask{
 		queue: q, streamPath: reqs[0].streamPath, since: reqs[0].since, until: reqs[0].until,
-		expected: reqs[0].expected, segments: segs, done: make(chan struct{}),
+		expected: reqs[0].expected, retried: reqs[0].retried, segments: segs, done: make(chan struct{}),
 	}
 	retry.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	if err := retry.Go(); err != nil {
@@ -443,6 +447,141 @@ func TestMergeQueueSkipsSegmentsExceedingExpected(t *testing.T) {
 			t.Fatalf("enqueued = %d, want 1 when expected is unknown", len(h.enqueued))
 		}
 	})
+}
+
+// logCapture 收集 slog 记录，供断言「有 Error 级信号」。
+type logCapture struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *logCapture) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *logCapture) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, r.Clone())
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *logCapture) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *logCapture) WithGroup(string) slog.Handler      { return h }
+
+// find 返回第一条「级别为 level 且消息含 substr」的记录。
+func (h *logCapture) find(level slog.Level, substr string) (slog.Record, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, r := range h.records {
+		if r.Level == level && strings.Contains(r.Message, substr) {
+			return r, true
+		}
+	}
+	return slog.Record{}, false
+}
+
+// attr 返回记录里指定键的字符串值。
+func attrString(r slog.Record, key string) (string, bool) {
+	var out string
+	found := false
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == key {
+			out, found = a.Value.String(), true
+			return false
+		}
+		return true
+	})
+	return out, found
+}
+
+// TestMergeRequeueIsBounded 钉住验收补丁：因「首段已替换但 DB 未提交」重登记
+// 最多 maxMergeRequeueAttempts 次（retried 随条目递增），超限不再重登记，并记
+// 带 streamPath/since/until 与标记路径的 Error 交给人工处置。
+//
+// 删掉 retried 上限判断 → 第 4 次仍会产生条目，本用例变红（且没有 Error 信号）。
+func TestMergeRequeueIsBounded(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	capture := &logCapture{}
+	first := m7s.RecordStream{FilePath: "cam/a.mp4", StorageType: "fake", Type: mergeRecordType}
+	now := time.Now()
+	task := &SegmentMergeTask{
+		queue:      &SegmentMergeQueue{plugin: p},
+		streamPath: "cam/obj",
+		since:      now.Add(-time.Hour),
+		until:      now.Add(-time.Minute),
+		expected:   2,
+		segments:   []m7s.RecordStream{first},
+	}
+	task.Logger = slog.New(capture)
+
+	// retried = 0,1,2：仍会重登记，计数 +1，窗口原样带回。
+	for i := 0; i < maxMergeRequeueAttempts; i++ {
+		task.retried = i
+		task.requeueNotCommittedMerge()
+		entries := p.pendingMerges.snapshot()
+		if len(entries) != 1 {
+			t.Fatalf("attempt %d: pending entries = %d, want 1", i, len(entries))
+		}
+		e := entries[0]
+		if e.retried != i+1 || e.expected != 2 || !e.since.Equal(task.since) || !e.until.Equal(task.until) {
+			t.Fatalf("attempt %d: entry = %+v, want retried=%d with the same window", i, e, i+1)
+		}
+		// 模拟 Tick 取走条目后再失败，避免同窗口多条并存干扰计数。
+		if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
+			t.Fatalf("attempt %d: entry not removed", i)
+		}
+	}
+
+	// retried = 3：超限，不再重登记，条目消失，且有 Error 信号。
+	task.retried = maxMergeRequeueAttempts
+	task.requeueNotCommittedMerge()
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("pending entries after %d requeues = %d, want 0 (bounded retry)", maxMergeRequeueAttempts, n)
+	}
+	rec, ok := capture.find(slog.LevelError, "giving up convergence")
+	if !ok {
+		t.Fatal("no Error-level log when the requeue limit is exceeded")
+	}
+	if got, ok := attrString(rec, "streamPath"); !ok || got != "cam/obj" {
+		t.Fatalf("Error log streamPath = %q, want cam/obj", got)
+	}
+	if got, ok := attrString(rec, "markerPath"); !ok || got != markerPathFor(first.FilePath) {
+		t.Fatalf("Error log markerPath = %q, want %q", got, markerPathFor(first.FilePath))
+	}
+}
+
+// TestAcquireMergeSlotRejectsCanceledContext 钉住验收补丁：ctx 已取消时不得拿到
+// 名额（即使名额空闲），也不得把名额留在占用状态。
+//
+// select 在「名额就绪」与「ctx.Done」同时成立时随机选择，因此这里重复 100 次：
+// 删掉入口/取得后的 ctx 检查 → 至少一次拿到名额（概率上必然发生）而变红。
+func TestAcquireMergeSlotRejectsCanceledContext(t *testing.T) {
+	q := &SegmentMergeQueue{sem: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 100; i++ {
+		if _, ok := q.acquireMergeSlot(ctx); ok {
+			t.Fatalf("acquireMergeSlot returned a slot for a canceled context (attempt %d)", i)
+		}
+		if n := len(q.sem); n != 0 {
+			t.Fatalf("canceled acquire left the slot occupied (attempt %d, len=%d)", i, n)
+		}
+	}
+	// nil sem（单测直接构造的队列）同样不得在已取消的 ctx 上「拿到名额」。
+	if _, ok := (&SegmentMergeQueue{}).acquireMergeSlot(ctx); ok {
+		t.Fatal("acquireMergeSlot returned a slot for a canceled context with nil sem")
+	}
+	// 正常 ctx 仍可取得并释放名额。
+	release, ok := q.acquireMergeSlot(context.Background())
+	if !ok {
+		t.Fatal("acquireMergeSlot refused a live context")
+	}
+	if n := len(q.sem); n != 1 {
+		t.Fatalf("slot not held after successful acquire: len=%d", n)
+	}
+	release()
+	if n := len(q.sem); n != 0 {
+		t.Fatalf("slot not released: len=%d", n)
+	}
 }
 
 // 编译期确认：FIX-3 引入的收集函数类型可被生产实现与注入实现共用。

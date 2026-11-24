@@ -417,8 +417,11 @@ func TestMergeQueueRealWorkReleasesSlotOnDispose(t *testing.T) {
 	}
 
 	q.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now()})
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("collect calls = %d, want 1 (队列已启动，任务必须被接纳)", got)
+	// Enqueue 至少采集一次（真实队列会在此同步 collect）。任务随后在自己的
+	// goroutine 里还会由 confirmSegments 再采集一次，因此这里只能断言 >= 1：
+	// 断言 == 1 会随调度时序假红（-count=3 下必现）。
+	if got := calls.Load(); got < 1 {
+		t.Fatalf("collect calls = %d, want >= 1 (队列已启动，任务必须被接纳)", got)
 	}
 	select {
 	case <-disposed:

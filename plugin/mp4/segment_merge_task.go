@@ -37,6 +37,10 @@ type mergeRequest struct {
 	// 收进了不属于本次意图的段（显式 fragment 分片链、上一场会话、同流并发的另一
 	// 路录制），此时合并会拼接并删除用户没打算合并的文件。
 	expected int
+	// retried 是本次请求因「首段已替换但 DB 未提交」重新登记的累计次数（0=首次）。
+	// 重登记有上限（maxMergeRequeueAttempts）：标记损坏或 DB 长期故障时，无限重试
+	// 只会每轮重复 Error 并占用合并名额，必须在超限后交给人工处置。
+	retried int
 }
 
 // maxMergeSegmentCount 是单次合并的硬上限（段数）。异常情况下一次合并可能
@@ -169,6 +173,7 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		since:      req.since,
 		until:      req.until,
 		expected:   req.expected,
+		retried:    req.retried,
 		segments:   segs,
 		done:       make(chan struct{}),
 	}
@@ -285,6 +290,9 @@ type SegmentMergeTask struct {
 	until time.Time
 	// expected 是入队时记录的期望段数，重登记收敛时原样带回。
 	expected int
+	// retried 是已因「首段已替换但 DB 未提交」重新登记的累计次数，重登记时 +1
+	// 并原样带回，达到 maxMergeRequeueAttempts 后放弃（见 requeueNotCommittedMerge）。
+	retried  int
 	segments []m7s.RecordStream
 	// done 在 Go 退出时关闭，供 Dispose 等待。由 Enqueue 建任务时创建；单测直接
 	// 构造的任务可以为 nil（Dispose 直接返回，Go 不 close）。
@@ -294,12 +302,24 @@ type SegmentMergeTask struct {
 // acquireMergeSlot 取得一个全局合并名额。sem 为 nil（单测直接构造的队列）时
 // 视为不限并发。返回的 release 必须由调用方 defer 调用；ok=false 表示等待期间
 // 任务被停止（插件 dispose / 显式 stop），此时不得产生任何 IO。
+//
+// ctx 已取消时必须直接拒绝，不能靠 select 的随机选择：名额空闲且 ctx 同时就绪时，
+// select 可能选中「拿到名额」分支，让已在 dispose 的任务继续跑完整个合并。因此
+// 入口先做一次非阻塞检查，拿到名额后再复核一次，已取消就把名额还回去。
 func (q *SegmentMergeQueue) acquireMergeSlot(ctx context.Context) (release func(), ok bool) {
+	if err := ctx.Err(); err != nil {
+		return nil, false
+	}
 	if q == nil || q.sem == nil {
 		return func() {}, true
 	}
 	select {
 	case q.sem <- struct{}{}:
+		// 取得名额与 ctx 取消可能同时发生：再检查一次，已取消立即归还名额。
+		if ctx.Err() != nil {
+			<-q.sem
+			return nil, false
+		}
 		return func() { <-q.sem }, true
 	case <-ctx.Done():
 		return nil, false

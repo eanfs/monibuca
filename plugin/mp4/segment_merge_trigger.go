@@ -42,6 +42,10 @@ type pendingMerge struct {
 	// expected 是期望段数（= max(resumeIntent.segments, 2)，首段计入）。达到该
 	// 段数说明本次意图的所有段都已定稿；不足 2 段本身就没有可合并的内容。
 	expected int
+	// retried 是该窗口因「首段已替换但 DB 未提交」重新登记的累计次数（0=首次，
+	// 仅 requeueNotCommittedMerge 会增加）。达到 maxMergeRequeueAttempts 后不再
+	// 重登记，避免标记损坏/DB 长期故障时无限重试。
+	retried int
 	// deadline 超过则放弃等待（或按已有段合并），避免条目永久驻留。
 	deadline time.Time
 	// lastCount 是上一轮收集到的段数，仅在段数变化时记一条 Debug。
@@ -150,12 +154,21 @@ func (s *pendingMergeStore) noteCount(streamPath string, gen uint64, n int) (pre
 	return prev, true
 }
 
-// trackPendingMerge 把已结束的录制意图登记为待合并条目。
+// trackPendingMerge 把已结束的录制意图登记为待合并条目，窗口上界取登记时刻。
 //
 // 三个登记点（giveUp 两条原因、StopRecord、OnRecordTaskStopped）都走这里；
 // nil 意图（没有在飞的意图）与合并关闭时什么都不做。最后一段通常要等 trailer
 // 重写 + 上传 + 延迟写库才定稿，所以这里只登记，不直接入队。
 func (p *MP4Plugin) trackPendingMerge(it *resumeIntent) {
+	p.trackPendingMergeUntil(it, time.Time{})
+}
+
+// trackPendingMergeUntil 与 trackPendingMerge 相同，但显式指定窗口上界 until。
+//
+// until 用于「新录制已开始」的场景（/mp4/api/start 覆盖旧意图）：上界必须是
+// 新录制启动之前的时刻，否则旧条目会把新会话已定稿的段一并收集、拼进旧文件并
+// 删除它们的行与对象。零值回落到登记时刻（现有行为）。
+func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 	if it == nil {
 		return
 	}
@@ -175,10 +188,19 @@ func (p *MP4Plugin) trackPendingMerge(it *resumeIntent) {
 	segments := int(it.segments.Load())
 	expected := max(segments, 2)
 	now := time.Now()
+	if until.IsZero() {
+		until = now
+	} else if until.Before(it.since) {
+		// 上界早于本场起点只会得到空窗口（条目到期后静默放弃）；回落到登记时刻，
+		// 与无 cutoff 时行为一致。
+		p.Debug("segment merge: cutoff before recording start, using now",
+			"streamPath", it.streamPath, "since", it.since, "cutoff", until)
+		until = now
+	}
 	dropped := p.pendingMerges.put(pendingMerge{
 		streamPath: it.streamPath,
 		since:      it.since,
-		until:      now,
+		until:      until,
 		expected:   expected,
 		deadline:   now.Add(merge.SettleTimeout),
 	})
@@ -310,7 +332,7 @@ func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(
 	p.Info("segment merge enqueued from pending table",
 		"streamPath", e.streamPath, "segments", count, "expected", e.expected,
 		"since", e.since, "until", e.until)
-	enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected})
+	enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected, retried: e.retried})
 	if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
 		// 入队期间条目已被删除（例如并发的 StopRecord 路径处理过）：只记 Debug，
 		// 同流的其它条目不受影响。
@@ -319,15 +341,31 @@ func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(
 	}
 }
 
+// maxMergeRequeueAttempts 是同一窗口因「首段已替换但 DB 未提交」重新登记的次数
+// 上限。超过后放弃并记 Error：首段已被替换而 DB 始终无法提交，继续重试只会每轮
+// 重复失败并占用合并名额，必须人工核对标记文件与 DB。
+const maxMergeRequeueAttempts = 3
+
 // requeueNotCommittedMerge 在「首段已被替换/上传成功但 DB 事务未提交」时，把
 // 同一 [since, until] 与 expected 重新放回待合并表，由看护 Tick 重试收敛。
 //
 // 收敛依据是首段旁的标记文件：首段当前大小与标记的 original_size 不同即说明替换
 // 已完成，重试只补 DB 与删段，不会重复拼接。deadline 取 SettleTimeout（最小 1m），
-// 超时后条目按常规策略放弃，不会永久驻留。plugin 为空（单测直接构造的任务）时
-// 跳过重登记。
+// 超时后条目按常规策略放弃，不会永久驻留。重登记最多 maxMergeRequeueAttempts 次
+// （retried 随条目一起传递），超限记 Error 并给出标记路径，交给人工处置。
+// plugin 为空（单测直接构造的任务）时跳过重登记。
 func (t *SegmentMergeTask) requeueNotCommittedMerge() {
 	if t.queue == nil || t.queue.plugin == nil {
+		return
+	}
+	markerPath := ""
+	if len(t.segments) > 0 {
+		markerPath = markerPathFor(t.segments[0].FilePath)
+	}
+	if t.retried >= maxMergeRequeueAttempts {
+		t.Error("segment merge: giving up convergence after repeated re-queues, manual action required",
+			"streamPath", t.streamPath, "since", t.since, "until", t.until,
+			"attempts", t.retried, "markerPath", markerPath)
 		return
 	}
 	settle := t.queue.plugin.RecordConfig.AutoResume.Merge.SettleTimeout
@@ -340,6 +378,7 @@ func (t *SegmentMergeTask) requeueNotCommittedMerge() {
 		since:      t.since,
 		until:      t.until,
 		expected:   t.expected,
+		retried:    t.retried + 1,
 		deadline:   deadline,
 	})
 	if dropped != nil {
@@ -348,7 +387,9 @@ func (t *SegmentMergeTask) requeueNotCommittedMerge() {
 			"limit", maxPendingMergesPerStream)
 	}
 	t.Warn("segment merge: first segment replaced but DB not committed, re-queued for convergence",
-		"streamPath", t.streamPath, "since", t.since, "until", t.until, "retryBy", deadline)
+		"streamPath", t.streamPath, "since", t.since, "until", t.until,
+		"attempt", t.retried+1, "maxAttempts", maxMergeRequeueAttempts,
+		"retryBy", deadline, "markerPath", markerPath)
 }
 
 // mergeQueueBusy 报告合并队列是否已有同一 streamPath 的合并在进行。

@@ -32,6 +32,13 @@ type mergeTempDirCleanupTask struct {
 }
 
 // Go 扫描 root 下过期的合并临时目录并删除。失败只记 Debug/Warn，不影响插件启动。
+//
+// 归属校验（缺一不可，避免把别的程序/别的用户的东西当成自己的残留）：
+//   - Lstat 且必须是真实目录（符号链接一律跳过，防止经由链接删到 root 之外）；
+//   - 目录名符合 os.MkdirTemp 的产物形态：前缀 + 1..10 位十进制数字
+//     （Go 的 nextRandom 是 uint32 的十进制表示、无前导零填充，核对自
+//     Go 1.27.3 src/os/tempfile.go）；
+//   - 非 Unix 平台跳过属主校验；Unix 上要求目录属主 uid 等于当前进程。
 func (t *mergeTempDirCleanupTask) Go() error {
 	entries, err := os.ReadDir(t.root)
 	if err != nil {
@@ -42,17 +49,29 @@ func (t *mergeTempDirCleanupTask) Go() error {
 	}
 	cutoff := time.Now().Add(-mergeTempDirMaxAge)
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "m7s-merge-") {
+		if !isMergeTempDirName(entry.Name()) {
 			continue
 		}
-		info, err := entry.Info()
+		dir := filepath.Join(t.root, entry.Name())
+		// 不信任 ReadDir 的类型信息：Lstat 确认它不是符号链接且确为目录。
+		info, err := os.Lstat(dir)
 		if err != nil {
+			continue
+		}
+		if !info.IsDir() {
+			// 符号链接/普通文件：不归本任务处理。
+			if info.Mode()&os.ModeSymlink != 0 {
+				t.Debug("segment merge: skip symlink in temp root", "tempDir", dir)
+			}
+			continue
+		}
+		if !mergeTempDirOwnedByCurrentUser(info) {
+			t.Debug("segment merge: skip temp dir owned by another user", "tempDir", dir)
 			continue
 		}
 		if !info.ModTime().Before(cutoff) {
 			continue
 		}
-		dir := filepath.Join(t.root, entry.Name())
 		if err := os.RemoveAll(dir); err != nil {
 			t.Warn("segment merge: remove stale temp dir failed", "tempDir", dir, "error", err)
 			continue
@@ -60,6 +79,21 @@ func (t *mergeTempDirCleanupTask) Go() error {
 		t.Info("segment merge: removed stale temp dir", "tempDir", dir, "age", time.Since(info.ModTime()))
 	}
 	return nil
+}
+
+// isMergeTempDirName 报告 name 是否形如 os.MkdirTemp(dir, "m7s-merge-*") 的产物：
+// "m7s-merge-" + 1..10 位十进制数字。
+func isMergeTempDirName(name string) bool {
+	rest, ok := strings.CutPrefix(name, "m7s-merge-")
+	if !ok || len(rest) < 1 || len(rest) > 10 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // mergeTempRoot 返回合并临时目录的根：配置为空时用系统临时目录。
