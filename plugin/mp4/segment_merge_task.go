@@ -32,8 +32,9 @@ const maxMergeSegmentCount = 64
 // SegmentMergeQueue 是按 streamPath 去重的 task.Work 队列。
 //
 // plugin 提供 DB 与日志上下文，runner 是 ffmpeg 执行器；二者在队列注册时注入。
-// 去重槽位（inflight）在入队前占用，由 SegmentMergeTask.Go 退出时的 defer 释放：
-// 合并期间同一流不会重复入队，任务无论成功、失败还是提前返回都不会永久占位。
+// 去重槽位（inflight）在入队前占用，由任务 Go 退出时的 defer（提前释放）与
+// OnDispose（兜底）释放：合并期间同一流不会重复入队，任务无论成功、失败还是
+// 提前返回都不会永久占位。
 type SegmentMergeQueue struct {
 	task.Work
 
@@ -48,7 +49,9 @@ type SegmentMergeQueue struct {
 	// 测试替换它即可同步观测「是否入队」，无需启动事件循环或等待 goroutine。
 	addTask func(*SegmentMergeTask)
 
-	// inflight 记录正在合并的 streamPath（sync.Map 作为去重集合）。
+	// inflight 记录正在合并的 streamPath → 占用该槽位的任务指针。
+	// 值是任务指针而非哨兵：释放时用 CompareAndDelete 比对归属，避免「陈旧释放」
+	// 删掉同路径新任务的槽位（见 release）。
 	inflight sync.Map
 }
 
@@ -66,7 +69,8 @@ type SegmentMergeQueue struct {
 //     不入队，同样不占用槽位；
 //   - 同一 streamPath 已在合并中：有意丢弃（同流串行），Warn 级可见。
 //
-// 只有真正入队后才持有去重槽位，槽位由任务 Go 退出时的 defer 释放。
+// 只有真正入队后才持有去重槽位；槽位值是该任务指针，由其 Go 退出的 defer
+// 与 OnDispose 兜底释放（按指针比对归属）。
 func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 	if req.streamPath == "" {
 		q.Debug("segment merge skipped: empty streamPath")
@@ -121,19 +125,22 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		return
 	}
 
+	// 先构造任务，再把「任务指针」作为槽位值存进去：释放时必须能比对归属，
+	// 避免陈旧释放误删同路径新任务的槽位（见 release）。
+	mergeTask := &SegmentMergeTask{
+		queue:      q,
+		streamPath: req.streamPath,
+		since:      req.since,
+		segments:   segs,
+	}
 	// 并发 Enqueue 只有一个能占到槽位；落败方不入队、也不得释放槽位。
-	if _, loaded := q.inflight.LoadOrStore(req.streamPath, struct{}{}); loaded {
+	if _, loaded := q.inflight.LoadOrStore(req.streamPath, mergeTask); loaded {
 		q.Warn("segment merge dropped: same stream already merging",
 			"streamPath", req.streamPath, "since", req.since)
 		return
 	}
 
-	if !q.add(&SegmentMergeTask{
-		queue:      q,
-		streamPath: req.streamPath,
-		since:      req.since,
-		segments:   segs,
-	}) {
+	if !q.add(mergeTask) {
 		return
 	}
 	// 只在队列真正接纳后记录，避免队列未运行时同一次请求同时出现「queued」与
@@ -150,9 +157,10 @@ func (q *SegmentMergeQueue) add(t *SegmentMergeTask) bool {
 	// 不被消费，也与会事件循环 goroutine 读切片构成数据竞争。
 	//
 	// OnDispose 覆盖「任务被接纳但从未真正跑 Go」（例如父 Job 在事件循环处理
-	// 该子任务前停止）的情况；正常路径由 Go 的 defer 提前释放，sync.Map.Delete
-	// 幂等，两条路径重复触发无害。
-	t.OnDispose(func() { q.release(t.streamPath) })
+	// 该子任务前停止）的情况；正常路径由 Go 的 defer 提前释放。释放按任务指针
+	// 比对归属（CompareAndDelete），两条路径重复触发或陈旧的 OnDispose 迟到都
+	// 不会误删同路径新任务的槽位。
+	t.OnDispose(func() { q.release(t) })
 
 	if q.addTask != nil {
 		q.addTask(t)
@@ -162,8 +170,12 @@ func (q *SegmentMergeQueue) add(t *SegmentMergeTask) bool {
 	// 出现在测试，直接回收槽位。已停止但注册过的队列交给 AddTaskRejected 识别。
 	// 不读 Task.state —— 它由事件循环 goroutine 无锁写入，跨 goroutine 读会
 	// 触发 -race（见 plugin.go 中 AddTaskRejected 的说明）。
+	//
+	// 这里读 q.Work.Context 也是跨 goroutine 读 Task 字段，安全性依赖：队列在
+	// AddTask 注册时一次性写入 Context，且本类型没有 Start()/不会触发 reset()，
+	// 注册后该字段不再改写。若将来给队列加 Start()，需改用其他判据。
 	if q.Work.Context == nil {
-		q.release(t.streamPath)
+		q.release(t)
 		q.Warn("segment merge queue not registered", "streamPath", t.streamPath)
 		return false
 	}
@@ -173,7 +185,7 @@ func (q *SegmentMergeQueue) add(t *SegmentMergeTask) bool {
 	// 「真的被拒」，在这里兜底回收槽位。
 	child := q.Work.AddTask(t)
 	if rejected, reason := m7s.AddTaskRejected(&q.Work, child); rejected {
-		q.release(t.streamPath)
+		q.release(t)
 		q.Warn("segment merge rejected by queue", "streamPath", t.streamPath, "reason", reason)
 		return false
 	}
@@ -192,11 +204,18 @@ func (q *SegmentMergeQueue) segmentLimit() int {
 	return limit
 }
 
-// release 释放 streamPath 的去重槽位。由 SegmentMergeTask.Go 的 defer 调用，
-// 必须覆盖所有退出路径（包括合并失败与 panic），否则该流永远无法再次入队。
-// 重复调用安全（sync.Map.Delete 幂等）。
-func (q *SegmentMergeQueue) release(streamPath string) {
-	q.inflight.Delete(streamPath)
+// release 释放 t 占用的去重槽位。由 SegmentMergeTask.Go 的 defer 与 OnDispose
+// 调用，必须覆盖所有退出路径（包括合并失败与 panic），否则该流永远无法再次入队。
+//
+// 用 CompareAndDelete 按任务指针比对归属，而不是无条件 Delete(streamPath)：
+// 任务 A 已释放槽位、同路径的新任务 B 又占用了它之后，A 迟到的 OnDispose 只能
+// 删掉属于自己的槽位，绝不能删掉 B 的——否则第三次 Enqueue 会再拿到槽位，导致
+// 两条合并任务并发处理同一路流。重复释放安全（无匹配即 no-op）。
+func (q *SegmentMergeQueue) release(t *SegmentMergeTask) {
+	if t == nil {
+		return
+	}
+	q.inflight.CompareAndDelete(t.streamPath, t)
 }
 
 // SegmentMergeTask 是单次合并任务。分段与插件/执行器都通过 queue 访问，
@@ -216,8 +235,9 @@ type SegmentMergeTask struct {
 // 阻塞操作；Run() 同步跑在队列（Work）的事件循环上，会卡住整个队列。
 // Go() 由 gotask 在独立 goroutine 中启动，并有 panic recover。
 func (t *SegmentMergeTask) Go() error {
-	// 去重槽位必须在任何退出路径释放（含 panic）；放在 defer 里保证不漏。
-	defer t.queue.release(t.streamPath)
+	// 去重槽位必须在任何退出路径释放（含 panic）；按任务指针比对归属，不会
+	// 误删之后同路径新任务占用的槽位。
+	defer t.queue.release(t)
 
 	// Task 5: 在此调用 mergeAndReplace 执行下载→拼接→上传覆盖→删除余段→改 DB。
 	return nil

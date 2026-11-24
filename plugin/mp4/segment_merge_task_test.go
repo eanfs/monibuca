@@ -426,6 +426,46 @@ func TestMergeQueueRealWorkReleasesSlotOnDispose(t *testing.T) {
 		t.Fatal("inflight slot not released after dispose")
 	}
 	// Go 的 defer 与 OnDispose 都会释放；重复释放必须幂等且不 panic。
-	q.release("cam/a")
-	q.release("cam/a")
+	// 用一个已不持有槽位的任务指针模拟迟到监听器，不得影响当前状态。
+	q.release(nil)
+	q.release(&SegmentMergeTask{queue: q, streamPath: "cam/a"})
+}
+
+// TestMergeQueueStaleReleaseKeepsNewOwner 钉住「陈旧释放不得删掉新任务的槽位」：
+// 任务 A 释放后同路径任务 B 拿到槽位，A 迟到的 OnDispose 再释放时必须无效。
+//
+// 这正是一次调度级窗口下的真实顺序：A 的 Go defer 释放 → 新意图 Enqueue 得到 B
+// → A 的 OnDispose 迟到。若 release 从 CompareAndDelete 退回无条件 Delete，
+// 本用例在第 3 步断言处必 FAIL，随后第三次 Enqueue 会拿到槽位导致并发合并。
+func TestMergeQueueStaleReleaseKeepsNewOwner(t *testing.T) {
+	q := &SegmentMergeQueue{plugin: &MP4Plugin{}}
+	q.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := &SegmentMergeTask{queue: q, streamPath: "cam/a"}
+	b := &SegmentMergeTask{queue: q, streamPath: "cam/a"}
+
+	// 1. A 占槽。2. A 的 Go defer 释放。
+	q.inflight.Store("cam/a", a)
+	q.release(a)
+	if _, ok := q.inflight.Load("cam/a"); ok {
+		t.Fatal("release(a) did not free A's slot")
+	}
+
+	// 3. 新任务 B 占同一路径。4. A 的 OnDispose 迟到。
+	if _, loaded := q.inflight.LoadOrStore("cam/a", b); loaded {
+		t.Fatal("B could not acquire the slot")
+	}
+	q.release(a)
+	owner, ok := q.inflight.Load("cam/a")
+	if !ok {
+		t.Fatal("stale release deleted B's slot")
+	}
+	if owner != b {
+		t.Fatalf("slot owner = %v, want B", owner)
+	}
+
+	// 反向断言：B 自己释放时必须真正删掉槽位。
+	q.release(b)
+	if _, ok := q.inflight.Load("cam/a"); ok {
+		t.Fatal("release(b) did not delete B's slot")
+	}
 }
