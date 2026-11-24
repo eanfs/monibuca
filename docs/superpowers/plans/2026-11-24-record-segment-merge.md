@@ -428,3 +428,38 @@ xde-installer 模板在 `autoresume` 下补：
 - 合并中途进程崩溃 → 保留多段，不自动重试。
 - 不做跨节点合并（cluster 模式下段可能分布在不同节点，v1 只在段所在节点处理；跨节点场景需先经 relay/单节点录制）。
 - 段间缺口压缩（时间轴不还原真实空档）。
+
+## 实施偏差（终审修订）
+
+计划正文保留原设计，以下为实现落地时与计划/初版实现的差异（终审裁定后定稿）：
+
+- **fmp4 排除**：合并范围收窄为 `record.type: mp4`（progressive）。fmp4 的
+  `end_time`/`duration` 在录制中被周期性推进，不能作为定稿信号，容器形态也与
+  ffmpeg concat 产物不一致；`record.type: fmp4` 时不发生合并（升级说明需写明）。
+- **待合并表（pendingMergeStore）**：意图结束不直接入队，而是登记
+  `[since, until]` 窗口 + expected + deadline，由看护 Tick 周期重试到段数达标或
+  `merge.settletimeout`。同一 streamPath 允许多场条目并存（每场一个窗口），
+  合并中时保留条目等下一轮重试。
+- **标记协议 v2**：`<首段>.merge.json` 记录 `original_size` + 每段
+  `id/file_path/end_time` + `expected_duration`。收敛（首段大小 != original_size）
+  只处理标记覆盖的段，标记与当前集合首段不匹配时记 Error 并跳过。
+- **只实现 `Go()`**：合并是分钟级阻塞操作，必须走 gotask 的独立 goroutine；
+  不得再补 `Run()`（gotask 同时见到 Run/Go 会先跑 Run 并 Stop）。任务 context
+  随插件 dispose 取消，`Dispose` 最多等 30s 让 Go 退出。
+- **全局串行**：新增 `merge.maxconcurrent`（默认 1）。gotask 的 Work 不是串行
+  队列（每个子任务各起 goroutine），必须用信号量限制全局并发；同一流另由
+  inflight 去重串行。磁盘空间检查在执行名额内进行。
+- **expected 守卫 + 执行前复核**：窗口内段数超过本次意图期望（显式 fragment
+  分片链、上一场会话、同流另一路录制）时跳过并 Warn；执行前用同一窗口/limit
+  重新收集，有序段 ID 与入队时不一致即放弃（不删任何对象、不重登记）。
+  `created_at` 回看容差由 30s 收紧到 2s。
+- **DB 未提交可收敛**：首段已替换但 DB 事务失败时返回可识别信号，任务把同一
+  窗口重新登记到待合并表（deadline = now + settletimeout，最小 1m），由 Tick
+  重试收敛；其它失败不重登记。
+- **存储加固放宽**：`isUnsafeStorageRoot` 只拒绝文件系统根，cwd 允许作为存储根
+  （registry 未配置 `storage.local` 时的隐式默认）；根自身/空路径/`.`/`..` 仍由
+  `objectRelPath`/`relativeWithin`/`isStorageRootTarget` 与 `os.Root` 拒绝。
+- **可回收的临时目录泄漏**：上传失败保留临时目录改为 Error 日志（带 `tempDir`），
+  队列注册时一次性清理超过 24h 的 `m7s-merge-*`。
+- **ffmpeg 缺失的降级**：`Start` 时 `LookPath(Merge.FFmpegPath)` 失败只告警一次
+  并整体关闭合并（不注册队列），不影响录制。
