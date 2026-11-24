@@ -849,17 +849,31 @@ func TestSegmentMergeQueueSurvivesRestart(t *testing.T) {
 	assertQueueAccepts(t, p2)
 }
 
-// TestMergeConfigDefaults 钉住新增配置项 mp4.record.autoresume.merge.settletimeout
-// 的默认值与 yaml 键绑定：字段名归一化后必须与文档里的 settletimeout 一致，
-// 写错键会被静默忽略（见 CLAUDE.md 的配置键陷阱）。
+// TestMergeConfigDefaults 钉住 mp4.record.autoresume.merge 全部配置项的默认值与
+// yaml 键绑定：字段名归一化后必须与文档/部署模板里的键一致（全小写、无下划线），
+// 写错键会被静默忽略（见 CLAUDE.md 的配置键陷阱），所以不仅要断言默认值，还要
+// 用非默认值逐个验证键真的绑定到了字段上。
 func TestMergeConfigDefaults(t *testing.T) {
 	p := &MP4Plugin{}
 	config.Parse(p, nil)
-	if !p.RecordConfig.AutoResume.Merge.Enable {
+	m := p.RecordConfig.AutoResume.Merge
+	if !m.Enable {
 		t.Fatal("merge.enable default = false, want true")
 	}
-	if got := p.RecordConfig.AutoResume.Merge.SettleTimeout; got != 10*time.Minute {
+	if got := m.FFmpegPath; got != "ffmpeg" {
+		t.Fatalf("merge.ffmpegpath default = %q, want ffmpeg", got)
+	}
+	if got := m.TempDir; got != "" {
+		t.Fatalf("merge.tempdir default = %q, want empty (系统临时目录)", got)
+	}
+	if got := m.Timeout; got != 30*time.Minute {
+		t.Fatalf("merge.timeout default = %v, want 30m", got)
+	}
+	if got := m.SettleTimeout; got != 10*time.Minute {
 		t.Fatalf("merge.settletimeout default = %v, want 10m", got)
+	}
+	if m.KeepSegments {
+		t.Fatal("merge.keepsegments default = true, want false")
 	}
 
 	p2 := &MP4Plugin{}
@@ -868,15 +882,32 @@ func TestMergeConfigDefaults(t *testing.T) {
 			"autoresume": map[string]any{
 				"merge": map[string]any{
 					"enable":        false,
+					"ffmpegpath":    "/opt/ffmpeg/bin/ffmpeg",
+					"tempdir":       "/data/merge-tmp",
+					"timeout":       "45m",
 					"settletimeout": "2m",
+					"keepsegments":  true,
 				},
 			},
 		},
 	})
-	if p2.RecordConfig.AutoResume.Merge.Enable {
+	m2 := p2.RecordConfig.AutoResume.Merge
+	if m2.Enable {
 		t.Fatal("merge.enable: false not bound")
 	}
-	if got := p2.RecordConfig.AutoResume.Merge.SettleTimeout; got != 2*time.Minute {
+	if got := m2.FFmpegPath; got != "/opt/ffmpeg/bin/ffmpeg" {
+		t.Fatalf("merge.ffmpegpath = %q, want /opt/ffmpeg/bin/ffmpeg", got)
+	}
+	if got := m2.TempDir; got != "/data/merge-tmp" {
+		t.Fatalf("merge.tempdir = %q, want /data/merge-tmp", got)
+	}
+	if got := m2.Timeout; got != 45*time.Minute {
+		t.Fatalf("merge.timeout = %v, want 45m", got)
+	}
+	if got := m2.SettleTimeout; got != 2*time.Minute {
 		t.Fatalf("merge.settletimeout = %v, want 2m", got)
+	}
+	if !m2.KeepSegments {
+		t.Fatal("merge.keepsegments: true not bound")
 	}
 }
