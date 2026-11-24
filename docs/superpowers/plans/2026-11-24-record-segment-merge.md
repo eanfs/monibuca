@@ -455,7 +455,8 @@ xde-installer 模板在 `autoresume` 下补：
   `created_at` 回看容差由 30s 收紧到 2s。
 - **DB 未提交可收敛**：首段已替换但 DB 事务失败时返回可识别信号，任务把同一
   窗口重新登记到待合并表（deadline = now + settletimeout，最小 1m），由 Tick
-  重试收敛；其它失败不重登记。
+  重试收敛；重登记最多 3 次，超限放弃并记 Error（带窗口与标记路径）交给人工，
+  其它失败不重登记。
 - **存储加固放宽**：`isUnsafeStorageRoot` 只拒绝文件系统根，cwd 允许作为存储根
   （registry 未配置 `storage.local` 时的隐式默认）；根自身/空路径/`.`/`..` 仍由
   `objectRelPath`/`relativeWithin`/`isStorageRootTarget` 与 `os.Root` 拒绝。
