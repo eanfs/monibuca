@@ -302,3 +302,72 @@ func TestLocalStorageDownloadToNotFound(t *testing.T) {
 		t.Fatalf("half-written dst should not exist, stat err = %v", statErr)
 	}
 }
+
+// TestLocalStorageFullPathWithin 钉住多段合并写入路径的存储根校验：相对路径按
+// 存储级别解析，绝对路径只允许落在对应根内；".." 与符号链接逃逸必须拒绝。
+func TestLocalStorageFullPathWithin(t *testing.T) {
+	dir := t.TempDir()
+	backup := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(dir, "sub", "a.mp4")
+	if err := os.WriteFile(inside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backupObj := filepath.Join(backup, "b.mp4")
+	if err := os.WriteFile(backupObj, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideObj := filepath.Join(outside, "secret.mp4")
+	if err := os.WriteFile(outsideObj, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": dir, "backuppath": backup})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+
+	// 相对路径：主存储与备用存储分别解析到对应根。
+	if got, err := st.FullPathWithin("sub/a.mp4", 1); err != nil || got != inside {
+		t.Fatalf("FullPathWithin(relative, level=1) = %q, %v; want %q", got, err, inside)
+	}
+	if got, err := st.FullPathWithin("b.mp4", 2); err != nil || got != backupObj {
+		t.Fatalf("FullPathWithin(relative, level=2) = %q, %v; want %q", got, err, backupObj)
+	}
+	// 绝对路径在根内：原样返回。
+	if got, err := st.FullPathWithin(inside, 1); err != nil || got != inside {
+		t.Fatalf("FullPathWithin(abs inside) = %q, %v; want %q", got, err, inside)
+	}
+	// 绝对路径在根外：拒绝。
+	if _, err := st.FullPathWithin(outsideObj, 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("FullPathWithin(abs outside) err = %v, want ErrInvalidObjectPath", err)
+	}
+	// 相对路径越界：拒绝。
+	for _, path := range []string{"../escape.mp4", "sub/../../escape.mp4", "/etc/passwd"} {
+		if _, err := st.FullPathWithin(path, 1); !errors.Is(err, ErrInvalidObjectPath) {
+			t.Fatalf("FullPathWithin(%q) err = %v, want ErrInvalidObjectPath", path, err)
+		}
+	}
+
+	// 符号链接逃逸：内核侧 os.Root 兜底拒绝。
+	if err := os.Symlink(outsideObj, filepath.Join(dir, "link.mp4")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, err := st.FullPathWithin("link.mp4", 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("FullPathWithin(symlink escape) err = %v, want ErrInvalidObjectPath", err)
+	}
+}
+
+// TestLocalStorageFullPathWithinRefusesUnsafeRoot 钉住「存储根不能是 cwd/文件系统根」
+// 对写入路径同样生效：registry 默认注入 "." 时不能把任意 cwd 路径解析为可写目标。
+func TestLocalStorageFullPathWithinRefusesUnsafeRoot(t *testing.T) {
+	st, err := NewLocalStorage(map[string]any{"path": "."})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	if _, err := st.FullPathWithin("m7s.db", 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("FullPathWithin with cwd root err = %v, want ErrInvalidObjectPath", err)
+	}
+}

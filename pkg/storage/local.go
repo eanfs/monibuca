@@ -186,6 +186,59 @@ func (s *LocalStorage) GetFullPath(relativePath string, storageLevel int) string
 	return filepath.Join(basePath, relativePath)
 }
 
+// FullPathWithin 返回 path 在指定存储级别根目录下的绝对路径，并在词法+内核两侧
+// 校验其不会逃出存储根。绝对路径按 relativeWithin 校验后原样返回；相对路径按
+// objectRelPath 校验后与 GetStoragePath(level) 拼接。
+//
+// 写入路径（如多段合并把产物 rename 到首段位置）不能直接用 GetFullPath：它只
+// 做 Join，DB 里的 "../" 或指向根外的符号链接会让写入落到存储根之外。内核侧用
+// os.Root 复核：路径已存在时 Stat（符号链接越界会失败）；尚不存在时校验父目录
+// 链，供即将写入的产物路径使用。
+func (s *LocalStorage) FullPathWithin(path string, storageLevel int) (string, error) {
+	if storageLevel == 0 {
+		storageLevel = 1
+	}
+	base := s.GetStoragePath(storageLevel)
+	if isUnsafeStorageRoot(base) {
+		return "", ErrInvalidObjectPath
+	}
+
+	var rel, abs string
+	if filepath.IsAbs(path) {
+		r, err := relativeWithin(base, path)
+		if err != nil {
+			return "", err
+		}
+		rel, abs = r, path
+	} else {
+		r, err := objectRelPath(path)
+		if err != nil {
+			return "", err
+		}
+		rel, abs = r, filepath.Join(base, r)
+	}
+
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", ErrFileNotFound
+		}
+		return "", fmt.Errorf("failed to open storage root: %w", err)
+	}
+	defer root.Close()
+	if _, statErr := root.Stat(rel); statErr != nil {
+		if !os.IsNotExist(statErr) {
+			// 符号链接逃逸等：内核侧拒绝。
+			return "", ErrInvalidObjectPath
+		}
+		// 文件尚不存在：至少要求父目录链在根内且存在。
+		if _, dirErr := root.OpenRoot(filepath.Dir(rel)); dirErr != nil {
+			return "", ErrInvalidObjectPath
+		}
+	}
+	return abs, nil
+}
+
 func (s *LocalStorage) CreateFile(ctx context.Context, path string) (File, error) {
 	// 选择存储路径
 	basePath, err := s.selectStoragePath()
