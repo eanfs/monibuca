@@ -201,6 +201,34 @@ func TestLocalStorageDeleteFromStorageLevel(t *testing.T) {
 	}
 }
 
+// TestLocalStorageRemoveWithinRejectsSiblingPrefix 钉住前缀判断不能用字符串
+// 前缀：存储根 /x/rec 与兄弟目录 /x/rec2 共享前缀，但后者不在根内。
+func TestLocalStorageRemoveWithinRejectsSiblingPrefix(t *testing.T) {
+	parent := t.TempDir()
+	base := filepath.Join(parent, "rec")
+	sibling := filepath.Join(parent, "rec2")
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(sibling, "x.mp4")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": base})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	if err := st.RemoveWithin(target); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("RemoveWithin(sibling) err = %v, want ErrInvalidObjectPath", err)
+	}
+	if _, statErr := os.Stat(target); statErr != nil {
+		t.Fatalf("sibling file must survive, stat err = %v", statErr)
+	}
+}
+
 // TestLocalStorageDownloadToNotFound 源对象不存在时必须映射为 ErrFileNotFound，
 // 且不得留下空的目标文件。
 func TestLocalStorageDownloadToNotFound(t *testing.T) {

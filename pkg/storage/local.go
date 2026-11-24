@@ -134,6 +134,9 @@ func NewLocalStorage(configAny any) (*LocalStorage, error) {
 	if err := os.MkdirAll(absPath, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create path: %w", err)
 	}
+	// 回写绝对路径：各方法都用它拼对象路径，留相对路径会让行为随进程 cwd
+	// 漂移；空 path 也会因此变成 cwd，而不是让 os.OpenRoot("") 失败。
+	config.Path = absPath
 
 	// 如果配置了备用路径，验证并创建
 	if config.BackupPath != "" {
@@ -144,6 +147,7 @@ func NewLocalStorage(configAny any) (*LocalStorage, error) {
 		if err := os.MkdirAll(backupAbsPath, 0755); err != nil {
 			return nil, fmt.Errorf("failed to create backup path: %w", err)
 		}
+		config.BackupPath = backupAbsPath
 	}
 
 	return &LocalStorage{
