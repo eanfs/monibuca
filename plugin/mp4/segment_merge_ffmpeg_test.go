@@ -62,7 +62,8 @@ func probeFrameCount(t *testing.T, path string) int {
 }
 
 // assertMerged 断言合并结果同时满足时长 ≈8s 与帧数 200±2（8s @ 25fps）。
-// 帧级断言能抓住段重复写入、段序颠倒、接缝丢帧等时长断言测不出的问题。
+// 帧级断言能抓住段重复写入与接缝丢帧这类时长断言测不出的问题。
+// 检出不了段序颠倒：夹具两段内容字节相同，任何顺序都产出同样的帧。
 func assertMerged(t *testing.T, out string) {
 	t.Helper()
 	if d := probeDuration(t, out); d < 7.5 || d > 8.5 {
