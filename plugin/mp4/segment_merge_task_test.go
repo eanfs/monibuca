@@ -2,12 +2,12 @@ package plugin_mp4
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
 
-	task "github.com/eanfs/gotask"
 	"gorm.io/gorm"
 	"m7s.live/v5"
 )
@@ -163,10 +163,110 @@ func TestMergeQueueCollectErrorDoesNotHoldSlot(t *testing.T) {
 	}
 }
 
-// TestMergeQueueRunReleasesSlotOnExit 任务退出（Run 返回）必须释放去重槽位，
-// 否则该流永远无法再次入队。这里直接调用 Run，验证的是 defer 释放本身，
-// 与 Task 5 将来在 Run 里插入的合并逻辑无关。
-func TestMergeQueueRunReleasesSlotOnExit(t *testing.T) {
+// TestMergeQueueInsufficientSegmentsDoesNotHoldSlot shouldMerge 为假同样不占用
+// 去重槽位：同一条流连续两次请求都应各自走到 collect（共 2 次）。
+func TestMergeQueueInsufficientSegmentsDoesNotHoldSlot(t *testing.T) {
+	h := newMergeQueueHarness()
+	h.collectReturns([]m7s.RecordStream{
+		{FilePath: "cam/a-001.mp4", StorageType: "s3", Type: "mp4"},
+	})
+
+	h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now()})
+	h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now()})
+
+	if h.collectCalls != 2 {
+		t.Fatalf("collect calls = %d, want 2 (第一次不应占住去重槽位)", h.collectCalls)
+	}
+	if len(h.enqueued) != 0 {
+		t.Fatalf("enqueued = %d tasks, want 0", len(h.enqueued))
+	}
+}
+
+// TestMergeQueueSkipsZeroSince 零值 since 会让 collect 退化成查全表，必须拒绝，
+// 且不调用 collect、不占用槽位。
+func TestMergeQueueSkipsZeroSince(t *testing.T) {
+	h := newMergeQueueHarness()
+	h.collectReturns(mergeableTestSegments())
+
+	h.queue.Enqueue(mergeRequest{streamPath: "cam/a"})
+
+	if h.collectCalls != 0 {
+		t.Fatalf("collect calls = %d, want 0 (零值 since 不应查库)", h.collectCalls)
+	}
+	if len(h.enqueued) != 0 {
+		t.Fatalf("enqueued = %d tasks, want 0", len(h.enqueued))
+	}
+}
+
+// TestMergeQueueSkipsTooManySegments 段数超过硬上限或配置的 MaxSegments 时跳过。
+func TestMergeQueueSkipsTooManySegments(t *testing.T) {
+	makeSegs := func(n int) []m7s.RecordStream {
+		segs := make([]m7s.RecordStream, n)
+		for i := range segs {
+			segs[i] = m7s.RecordStream{
+				FilePath: fmt.Sprintf("cam/a-%03d.mp4", i), StorageType: "s3", Type: "mp4",
+			}
+		}
+		return segs
+	}
+	since := time.Now()
+
+	t.Run("hard limit", func(t *testing.T) {
+		h := newMergeQueueHarness()
+		h.collectReturns(makeSegs(maxMergeSegmentCount + 1))
+		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: since})
+		if len(h.enqueued) != 0 {
+			t.Fatalf("enqueued = %d tasks over hard limit, want 0", len(h.enqueued))
+		}
+	})
+
+	t.Run("configured limit", func(t *testing.T) {
+		h := newMergeQueueHarness()
+		h.queue.plugin.RecordConfig.AutoResume.MaxSegments = 2
+		h.collectReturns(makeSegs(3))
+		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: since})
+		if len(h.enqueued) != 0 {
+			t.Fatalf("enqueued = %d tasks over configured limit, want 0", len(h.enqueued))
+		}
+	})
+
+	t.Run("at configured limit", func(t *testing.T) {
+		h := newMergeQueueHarness()
+		h.queue.plugin.RecordConfig.AutoResume.MaxSegments = 2
+		h.collectReturns(makeSegs(2))
+		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: since})
+		if len(h.enqueued) != 1 {
+			t.Fatalf("enqueued = %d tasks at configured limit, want 1", len(h.enqueued))
+		}
+	})
+}
+
+// TestMergeQueueDropsWhenQueueNotRunning 队列未启动（零值为 INIT）时 AddTask 不会
+// 执行任务，入队前必须主动释放去重槽位；槽位没泄漏时第二次请求仍能走到 collect。
+func TestMergeQueueDropsWhenQueueNotRunning(t *testing.T) {
+	q := &SegmentMergeQueue{plugin: &MP4Plugin{}}
+	q.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	calls := 0
+	q.collect = func(_ *gorm.DB, _ string, _ time.Time) ([]m7s.RecordStream, error) {
+		calls++
+		return mergeableTestSegments(), nil
+	}
+
+	q.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now()})
+	q.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now()})
+
+	if calls != 2 {
+		t.Fatalf("collect calls = %d, want 2 (拒绝后槽位必须释放，才能再次入队)", calls)
+	}
+	if _, ok := q.inflight.Load("cam/a"); ok {
+		t.Fatal("inflight slot leaked when queue not running")
+	}
+}
+
+// TestMergeQueueGoReleasesSlotOnExit 任务退出（Go 返回）必须释放去重槽位，
+// 否则该流永远无法再次入队。这里直接调用 Go，验证的是 defer 释放本身，
+// 与 Task 5 将来在 Go 里插入的合并逻辑无关。
+func TestMergeQueueGoReleasesSlotOnExit(t *testing.T) {
 	h := newMergeQueueHarness()
 	h.collectReturns(mergeableTestSegments())
 	now := time.Now()
@@ -177,12 +277,12 @@ func TestMergeQueueRunReleasesSlotOnExit(t *testing.T) {
 	}
 	first := h.enqueued[0]
 
-	if err := first.Run(); !errors.Is(err, task.ErrTaskComplete) {
-		t.Fatalf("Run() = %v, want ErrTaskComplete", err)
+	if err := first.Go(); err != nil {
+		t.Fatalf("Go() = %v, want nil", err)
 	}
 
 	h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: now})
 	if len(h.enqueued) != 2 {
-		t.Fatalf("enqueued = %d tasks after Run exit, want 2 (槽位未释放)", len(h.enqueued))
+		t.Fatalf("enqueued = %d tasks after Go exit, want 2 (槽位未释放)", len(h.enqueued))
 	}
 }
