@@ -26,6 +26,10 @@ type mergeRequest struct {
 	streamPath string
 	// since 是本次录制意图的起点（绝对时间），作为段收集窗口的下界。
 	since time.Time
+	// until 是本次录制意图被删除的时刻，作为段收集窗口的上界；零值表示无上界。
+	// 没有上界时，旧会话的待合并条目会把新会话已定稿的段一并收集、拼进旧文件并
+	// 删除它们的行与对象（跨会话合并，数据归属错乱）。
+	until time.Time
 }
 
 // maxMergeSegmentCount 是单次合并的硬上限（段数）。异常情况下一次合并可能
@@ -45,8 +49,9 @@ type SegmentMergeQueue struct {
 	runner mergeRunner
 
 	// collect 可注入段收集实现（测试用）；nil 时使用包级 collectMergeSegments。
-	// limit 由队列按 segmentLimit() 传入，实现应只取 limit+1 行（0 表示不限）。
-	collect func(db *gorm.DB, streamPath string, since time.Time, limit int) ([]m7s.RecordStream, error)
+	// until 为零表示无上界；limit 由队列按 segmentLimit() 传入，实现应只取
+	// limit+1 行（0 表示不限）。
+	collect func(db *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error)
 
 	// addTask 可注入入队执行点（测试用）；nil 时走 Work.AddTask。
 	// 测试替换它即可同步观测「是否入队」，无需启动事件循环或等待 goroutine。
@@ -113,10 +118,10 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		collect = collectMergeSegments
 	}
 	limit := q.segmentLimit()
-	segs, err := collect(db, req.streamPath, req.since, limit)
+	segs, err := collect(db, req.streamPath, req.since, req.until, limit)
 	if err != nil {
 		q.Warn("segment merge: collect segments failed",
-			"streamPath", req.streamPath, "since", req.since, "error", err)
+			"streamPath", req.streamPath, "since", req.since, "until", req.until, "error", err)
 		return
 	}
 	// 第二道防线：collect 应只返回 limit+1 行（含注入实现），这里仍按实际
@@ -138,6 +143,7 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		queue:      q,
 		streamPath: req.streamPath,
 		since:      req.since,
+		until:      req.until,
 		segments:   segs,
 	}
 	// 并发 Enqueue 只有一个能占到槽位；落败方不入队、也不得释放槽位。
@@ -233,7 +239,9 @@ type SegmentMergeTask struct {
 	queue      *SegmentMergeQueue
 	streamPath string
 	since      time.Time
-	segments   []m7s.RecordStream
+	// until 是段收集窗口上界（与入队请求一致），仅用于日志/排障。
+	until    time.Time
+	segments []m7s.RecordStream
 }
 
 // Go 实现合并任务主体。

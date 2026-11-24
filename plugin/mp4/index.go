@@ -109,6 +109,13 @@ type MP4Plugin struct {
 	// 由续录看护 Tick 周期重试（见 segment_merge_trigger.go）。零值可用。
 	pendingMerges pendingMergeStore
 
+	// mergeQueue 是本次插件生命周期独占的录制段合并队列（Merge.Enable 时在
+	// Start 注册）。必须是每实例一个：进程内重启（/api/restart）会造新插件，
+	// 包级实例在上个生命周期已被 dispose，gotask 的 stopOnce 不重置，复用会让
+	// 之后所有入队被静默拒绝。写入发生在 Start、autoResumeTask 注册之前；
+	// 读取只发生在看护 Tick 的 goroutine。
+	mergeQueue *SegmentMergeQueue
+
 	// storageValidator 是录制存储校验的测试注入点；生产为 nil，走
 	// Server.ValidateRecordingStorage。API 接线测试不启动完整存储子系统，
 	// 但必须验证 StartRecord/StopRecord 对意图表的真实副作用。
@@ -129,11 +136,6 @@ const defaultConfig m7s.DefaultYaml = `publish:
 // /download handler 302 到 target;返回 ("", false) 则走本地下载逻辑。
 // 单机部署为 nil。
 var DownloadHook func(streamPath string) (target string, ok bool)
-
-// segmentMergeQueue 是进程级的录制段合并队列，插件 Start 时注册（仅合并开启）。
-// 包级变量是因为续录看护 Tick 与待合并重试需要共用同一个实例：注册到别的零值
-// 实例上，入队会落到「队列未注册」分支永远不执行。
-var segmentMergeQueue SegmentMergeQueue
 
 // var exceptionChannel = make(chan *Exception)
 var _ = m7s.InstallPlugin[MP4Plugin](m7s.PluginMeta{

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	task "github.com/eanfs/gotask"
@@ -39,8 +40,13 @@ type resumeIntent struct {
 	// deadline 是绝对截止时间（首次启动时刻 + duration）。续录任务的
 	// Duration 取 deadline 剩余量，从而保证多段累计不超过原请求的总时长。
 	deadline time.Time
-	// segments 是已产生的段数（首段计入）。用于 MaxSegments 上限。
-	segments int
+	// segments 是已产生的段数（首段计入）。用于 MaxSegments 上限与待合并的期望段数。
+	//
+	// 用原子量而不是普通 int：看护 Tick 在 resumeRecording 里自增，而 HTTP goroutine
+	// （StopRecord / OnRecordTaskStopped）在 trackPendingMerge 里读。stop 恰好落在
+	// isCurrent 与自增之间时读到 n-1，会让待合并提前按 n-1 段入队、漏掉最后一段。
+	// resumeIntent 只经指针使用（store/take/snapshot 均返回指针），不涉及拷贝。
+	segments atomic.Int32
 	// waitingSince 是「录制已结束、正在等流恢复」的起点；录制活跃时为零值。
 	// 由看护 Tick 维护，用于 MaxWait 超时判定。
 	waitingSince time.Time
@@ -49,7 +55,8 @@ type resumeIntent struct {
 // autoResumeStore 是按 streamPath 索引的意图表（并发安全）。
 // 记录由 HTTP API（Start/StopRecord）与看护 Tick 并发访问。锁只保护 map 成员
 // （增删/查找）；resumeIntent 的字段由看护 Tick 单 goroutine 写入，HTTP API
-// 只整体替换或删除条目，不原地修改已登记意图的字段。
+// 只整体替换或删除条目，不原地修改已登记意图的字段。唯一例外是 segments：
+// 它由 Tick 自增、HTTP goroutine 读取，因此是 atomic.Int32（见 resumeIntent）。
 type autoResumeStore struct {
 	mu sync.Mutex
 	m  map[string]*resumeIntent
@@ -146,7 +153,7 @@ func decideResume(it *resumeIntent, active, streamUp bool, now time.Time, maxWai
 		return resumeActionWait, ""
 	}
 	// 3) 段数上限（首段已计入）。
-	if maxSegments > 0 && it.segments >= maxSegments {
+	if maxSegments > 0 && int(it.segments.Load()) >= maxSegments {
 		return resumeActionGiveUp, "max segments reached"
 	}
 	// 4) 流未恢复：等；超过 MaxWait 则放弃，避免意图永久驻留。
@@ -213,7 +220,14 @@ func (t *autoResumeTask) Tick(any) {
 		// gorm 对 nil DB 会 panic；没有数据库也无从判断段数，保留条目靠超时兜底。
 		collect = nil
 	}
-	t.plugin.tickPendingMerges(time.Now(), collect, segmentMergeQueue.Enqueue)
+	// 队列是每插件实例一个（重启会造新插件、旧队列已 dispose）：读 p.mergeQueue
+	// 与 Start 的写入之间靠「autoResumeTask 在本字段赋值之后才注册/启动」建立
+	// happens-before。队列注册被拒时为 nil，tick 会保留条目到 deadline 再告警。
+	var enqueue func(mergeRequest)
+	if q := t.plugin.mergeQueue; q != nil {
+		enqueue = q.Enqueue
+	}
+	t.plugin.tickPendingMerges(time.Now(), collect, enqueue)
 }
 
 // registerResumeIntent 在 API 启动录制成功后登记意图。
@@ -223,14 +237,22 @@ func (p *MP4Plugin) registerResumeIntent(streamPath string, conf config.Record) 
 	if !p.RecordConfig.AutoResume.Enable || duration <= 0 {
 		return
 	}
+	// 新会话取代旧会话：旧意图留下的待合并条目窗口下界是上一场录制，必须失效，
+	// 否则旧条目会把本场已定稿的段一并收集、拼进上一场的文件并删除它们的行与
+	// 对象（跨会话合并）。删除发生在 put 之前，不依赖两表之间的锁顺序。
+	if p.pendingMerges.remove(streamPath) {
+		p.Debug("segment merge: dropped stale pending merge for new recording session",
+			"streamPath", streamPath)
+	}
 	now := time.Now()
-	p.resumeStore.put(&resumeIntent{
+	it := &resumeIntent{
 		streamPath: streamPath,
 		conf:       conf,
 		since:      now,
 		deadline:   now.Add(duration),
-		segments:   1,
-	})
+	}
+	it.segments.Store(1)
+	p.resumeStore.put(it)
 	p.Info("auto resume intent registered", "streamPath", streamPath, "duration", duration)
 }
 
@@ -293,10 +315,10 @@ func (p *MP4Plugin) autoResumeTickWith(
 			if p.resumeStore.remove(it.streamPath) {
 				if reason == resumeReasonDeadlineReached {
 					p.Debug("auto resume finished",
-						"streamPath", it.streamPath, "reason", reason, "segments", it.segments)
+						"streamPath", it.streamPath, "reason", reason, "segments", it.segments.Load())
 				} else {
 					p.Warn("auto resume stopped",
-						"streamPath", it.streamPath, "reason", reason, "segments", it.segments)
+						"streamPath", it.streamPath, "reason", reason, "segments", it.segments.Load())
 				}
 				// 意图结束不代表段已定稿：最后一段还要收尾，登记待合并由 Tick 重试。
 				p.trackPendingMerge(it)
@@ -404,8 +426,8 @@ func (p *MP4Plugin) resumeRecording(it *resumeIntent) {
 			"streamPath", it.streamPath, "reason", job.GetTask().StopReason())
 		return
 	}
-	it.segments++
+	segments := it.segments.Add(1)
 	it.waitingSince = time.Time{}
 	p.Info("auto recording resumed",
-		"streamPath", it.streamPath, "segments", it.segments, "remaining", remaining)
+		"streamPath", it.streamPath, "segments", segments, "remaining", remaining)
 }

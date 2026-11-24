@@ -32,25 +32,31 @@ const segmentLookbackSlack = 30 * time.Second
 // 因此 end_time IS NOT NULL 就是可靠的定稿信号。
 const mergeRecordType = "mp4"
 
-// collectMergeSegments 返回 since 之后、指定流、已定稿的 progressive mp4 段，
-// 按开始时间升序。
+// collectMergeSegments 返回 [since, until] 窗口内、指定流、已定稿的 progressive
+// mp4 段，按开始时间升序。
 // 时间窗口用 created_at 而不是 start_time：首段 StartTime 可能略早于 since（开片与登记
 // 合并意图存在竞态），按 start_time 过滤会静默丢掉开场；created_at 用回看容差兜底。
+// until 是上界（本次录制意图被删除的时刻），零值表示无上界。有上界时用裸值、
+// 不加容差：下一场录制在意图结束后立刻开片，加容差就会把新会话的首段并进旧会话
+// （跨会话合并会删掉新会话的行与对象）。
 // end_time > start_time 排除零时长行（无样本也会写 end_time）：只合 mp4 时该判据
 // 是安全的，且能避免把空段送进 ffmpeg。
 //
 // limit > 0 时只取 limit+1 行（多取一行供调用方判断是否超限），避免异常时间窗
 // 一次 materialize 上千行；limit <= 0 表示不限制。
-func collectMergeSegments(db *gorm.DB, streamPath string, since time.Time, limit int) ([]m7s.RecordStream, error) {
+func collectMergeSegments(db *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error) {
 	query := db.Where(
 		"stream_path = ? AND type = ? AND created_at >= ? AND end_time IS NOT NULL AND end_time > start_time",
 		streamPath, mergeRecordType, since.Add(-segmentLookbackSlack),
-	).Order("start_time ASC")
+	)
+	if !until.IsZero() {
+		query = query.Where("created_at <= ?", until)
+	}
 	if limit > 0 {
 		query = query.Limit(limit + 1)
 	}
 	var segs []m7s.RecordStream
-	err := query.Find(&segs).Error
+	err := query.Order("start_time ASC").Find(&segs).Error
 	return segs, err
 }
 

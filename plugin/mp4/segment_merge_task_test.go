@@ -51,7 +51,7 @@ func newMergeQueueHarness() *mergeQueueHarness {
 
 // collectReturns 让注入的 collect 记录调用次数与入参，并返回固定结果。
 func (h *mergeQueueHarness) collectReturns(segs []m7s.RecordStream) {
-	h.queue.collect = func(_ *gorm.DB, streamPath string, since time.Time, limit int) ([]m7s.RecordStream, error) {
+	h.queue.collect = func(_ *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error) {
 		h.collectCalls++
 		h.lastStream = streamPath
 		h.lastSince = since
@@ -153,7 +153,7 @@ func TestMergeQueueDeduplicatesByStreamPath(t *testing.T) {
 func TestMergeQueueCollectErrorDoesNotHoldSlot(t *testing.T) {
 	h := newMergeQueueHarness()
 	calls := 0
-	h.queue.collect = func(_ *gorm.DB, _ string, _ time.Time, _ int) ([]m7s.RecordStream, error) {
+	h.queue.collect = func(_ *gorm.DB, _ string, _ time.Time, _ time.Time, _ int) ([]m7s.RecordStream, error) {
 		calls++
 		h.collectCalls++
 		if calls == 1 {
@@ -295,10 +295,10 @@ func TestMergeQueueSegmentLimitBoundary(t *testing.T) {
 			h := newMergeQueueHarness()
 			h.queue.plugin.DB = db
 			h.queue.plugin.RecordConfig.AutoResume.MaxSegments = 2
-			h.queue.collect = func(db *gorm.DB, streamPath string, since time.Time, limit int) ([]m7s.RecordStream, error) {
+			h.queue.collect = func(db *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error) {
 				h.collectCalls++
 				h.lastLimit = limit
-				return collectMergeSegments(db, streamPath, since, limit)
+				return collectMergeSegments(db, streamPath, since, until, limit)
 			}
 
 			h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: since})
@@ -322,7 +322,7 @@ func TestMergeQueueDropsWhenQueueNotRegistered(t *testing.T) {
 	q := &SegmentMergeQueue{plugin: &MP4Plugin{}}
 	q.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	calls := 0
-	q.collect = func(_ *gorm.DB, _ string, _ time.Time, _ int) ([]m7s.RecordStream, error) {
+	q.collect = func(_ *gorm.DB, _ string, _ time.Time, _ time.Time, _ int) ([]m7s.RecordStream, error) {
 		calls++
 		return mergeableTestSegments(), nil
 	}
@@ -349,7 +349,7 @@ func TestMergeQueueRejectedByStoppedQueueReleasesSlot(t *testing.T) {
 	cancel(errors.New("queue stopped"))
 	q.Work.Context = ctx
 	calls := 0
-	q.collect = func(_ *gorm.DB, _ string, _ time.Time, _ int) ([]m7s.RecordStream, error) {
+	q.collect = func(_ *gorm.DB, _ string, _ time.Time, _ time.Time, _ int) ([]m7s.RecordStream, error) {
 		calls++
 		return mergeableTestSegments(), nil
 	}
@@ -408,7 +408,7 @@ func TestMergeQueueRealWorkReleasesSlotOnDispose(t *testing.T) {
 	disposed := make(chan struct{}, 1)
 	q.Work.OnDescendantsDispose(func(task.ITask) { disposed <- struct{}{} })
 	calls := 0
-	q.collect = func(_ *gorm.DB, _ string, _ time.Time, _ int) ([]m7s.RecordStream, error) {
+	q.collect = func(_ *gorm.DB, _ string, _ time.Time, _ time.Time, _ int) ([]m7s.RecordStream, error) {
 		calls++
 		return mergeableTestSegments(), nil
 	}

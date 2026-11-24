@@ -50,7 +50,7 @@ func TestCollectMergeSegmentsFiltersWindowAndStream(t *testing.T) {
 	insert("cam/b", "b/1.mp4", since.Add(time.Minute), since.Add(2*time.Minute)) // 别的流
 	insert("cam/a", "a/pending.mp4", since.Add(5*time.Minute), time.Time{})      // 未定稿
 
-	segs, err := collectMergeSegments(db, "cam/a", since, 0)
+	segs, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestCollectMergeSegmentsKeepsFirstSegmentStartedBeforeSince(t *testing.T) {
 		}
 	}
 
-	got, err := collectMergeSegments(db, "cam/a", since, 0)
+	got, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestCollectMergeSegmentsCreatedAtTolerance(t *testing.T) {
 	insert("a/inside.mp4", since.Add(-10*time.Second)) // 容差内，保留
 	insert("a/outside.mp4", since.Add(-2*time.Minute)) // 容差外，排除
 
-	segs, err := collectMergeSegments(db, "cam/a", since, 0)
+	segs, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestCollectMergeSegmentsCollectsOnlyProgressiveMP4(t *testing.T) {
 	insert("a/2.m4s", "fmp4", since.Add(3*time.Minute), since.Add(3*time.Minute+10*time.Second))
 	insert("a/3.flv", "flv", since.Add(5*time.Minute), since.Add(6*time.Minute))
 
-	segs, err := collectMergeSegments(db, "cam/a", since, 0)
+	segs, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestCollectMergeSegmentsExcludesZeroDurationMP4(t *testing.T) {
 	insert("a/normal.mp4", start, start.Add(time.Minute))
 	insert("a/zero.mp4", start.Add(2*time.Minute), start.Add(2*time.Minute)) // end_time == start_time
 
-	segs, err := collectMergeSegments(db, "cam/a", since, 0)
+	segs, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestCollectMergeSegmentsRespectsLimit(t *testing.T) {
 		}
 	}
 
-	limited, err := collectMergeSegments(db, "cam/a", since, 2)
+	limited, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,12 +196,49 @@ func TestCollectMergeSegmentsRespectsLimit(t *testing.T) {
 		t.Fatalf("limited len = %d, want 3 (limit+1)", len(limited))
 	}
 
-	all, err := collectMergeSegments(db, "cam/a", since, 0)
+	all, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(all) != 5 {
 		t.Fatalf("unlimited len = %d, want 5", len(all))
+	}
+}
+
+// TestCollectMergeSegmentsRespectsUntil 钉住段收集窗口的上界：until 是「本次录制
+// 意图被删除的时刻」，必须用裸值（不加回看容差）。没有上界时，旧会话的待合并
+// 条目会把下一场录制已定稿的段一并收集、拼进旧文件并删除它们的行与对象。
+func TestCollectMergeSegmentsRespectsUntil(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	since := time.Now().Add(-time.Hour)
+	until := since.Add(10 * time.Minute)
+	insert := func(fp string, createdAt time.Time) {
+		if err := db.Create(&m7s.RecordStream{
+			StreamPath: "cam/a", FilePath: fp, StorageType: "s3", Type: "mp4",
+			StartTime: createdAt, EndTime: createdAt.Add(time.Minute), CreatedAt: createdAt,
+		}).Error; err != nil {
+			t.Fatalf("insert %s: %v", fp, err)
+		}
+	}
+	insert("a/before.mp4", since.Add(-time.Hour)) // 窗口下界之前
+	insert("a/old.mp4", since.Add(time.Minute))   // 本会话
+	insert("a/new.mp4", until.Add(time.Minute))   // 下一场会话（until 之后）
+
+	segs, err := collectMergeSegments(db, "cam/a", since, until, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segs) != 1 || segs[0].FilePath != "a/old.mp4" {
+		t.Fatalf("segs = %v, want only a/old.mp4", segs)
+	}
+
+	// 零值 until = 无上界：下一场会话的段会进来（不校验窗口时就是跨会话合并）。
+	all, err := collectMergeSegments(db, "cam/a", since, time.Time{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 || all[0].FilePath != "a/old.mp4" || all[1].FilePath != "a/new.mp4" {
+		t.Fatalf("segs without until = %v, want [a/old.mp4 a/new.mp4]", all)
 	}
 }
 

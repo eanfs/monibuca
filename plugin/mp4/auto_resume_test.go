@@ -19,7 +19,9 @@ func newAutoResumeTestPlugin() *MP4Plugin {
 func TestDecideResume(t *testing.T) {
 	now := time.Now()
 	base := func() *resumeIntent {
-		return &resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1}
+		it := &resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour)}
+		it.segments.Store(1)
+		return it
 	}
 	cases := []struct {
 		name        string
@@ -41,7 +43,7 @@ func TestDecideResume(t *testing.T) {
 		},
 		{
 			name:     "段数达到上限 -> 放弃",
-			intent:   func() *resumeIntent { it := base(); it.segments = 2; return it },
+			intent:   func() *resumeIntent { it := base(); it.segments.Store(2); return it },
 			streamUp: true, maxSegments: 2, want: resumeActionGiveUp,
 		},
 		{
@@ -78,7 +80,7 @@ func TestDecideResume(t *testing.T) {
 // 意图表并发安全 + 基本增删语义。
 func TestAutoResumeStore(t *testing.T) {
 	var s autoResumeStore
-	it := &resumeIntent{streamPath: "live/a", segments: 1}
+	it := &resumeIntent{streamPath: "live/a"}
 	s.put(it)
 	if got := len(s.snapshot()); got != 1 {
 		t.Fatalf("snapshot len = %d, want 1", got)
@@ -104,13 +106,13 @@ func TestAutoResumeStore(t *testing.T) {
 // 旧意图，否则正在收尾的旧快照会把用户刚停掉的录制重新拉起。
 func TestAutoResumeStoreIsCurrent(t *testing.T) {
 	var s autoResumeStore
-	oldIt := &resumeIntent{streamPath: "live/a", deadline: time.Now().Add(time.Hour), segments: 1}
+	oldIt := &resumeIntent{streamPath: "live/a", deadline: time.Now().Add(time.Hour)}
 	s.put(oldIt)
 	if !s.isCurrent(oldIt) {
 		t.Fatal("isCurrent(just put) = false, want true")
 	}
 	// /mp4/api/start 用新意图替换旧意图。
-	newIt := &resumeIntent{streamPath: "live/a", deadline: time.Now().Add(2 * time.Hour), segments: 1}
+	newIt := &resumeIntent{streamPath: "live/a", deadline: time.Now().Add(2 * time.Hour)}
 	s.put(newIt)
 	if s.isCurrent(oldIt) {
 		t.Fatal("isCurrent(replaced) = true, want false")
@@ -138,7 +140,7 @@ func TestAutoResumeTickWith(t *testing.T) {
 
 	t.Run("录制活跃 -> 不续录、清零等待计时且不探测流状态", func(t *testing.T) {
 		p := newPlugin()
-		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1,
+		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour),
 			waitingSince: now.Add(-time.Minute)})
 		var resumed int
 		p.autoResumeTickWith(
@@ -162,7 +164,7 @@ func TestAutoResumeTickWith(t *testing.T) {
 
 	t.Run("录制结束且流恢复 -> 续录", func(t *testing.T) {
 		p := newPlugin()
-		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1,
+		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour),
 			waitingSince: now.Add(-time.Minute)})
 		var got []string
 		p.autoResumeTickWith(
@@ -178,7 +180,7 @@ func TestAutoResumeTickWith(t *testing.T) {
 
 	t.Run("流未恢复超过 MaxWait -> 清理意图", func(t *testing.T) {
 		p := newPlugin()
-		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1,
+		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour),
 			waitingSince: now.Add(-6 * time.Minute)})
 		p.autoResumeTickWith(
 			func(string) bool { return false },
@@ -193,7 +195,7 @@ func TestAutoResumeTickWith(t *testing.T) {
 
 	t.Run("duration 到期 -> 清理意图", func(t *testing.T) {
 		p := newPlugin()
-		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(-time.Second), segments: 1})
+		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(-time.Second)})
 		p.autoResumeTickWith(
 			func(string) bool { return false },
 			func(string) bool { return true },
@@ -228,8 +230,8 @@ func TestRegisterResumeIntent(t *testing.T) {
 	if len(snap) != 1 || snap[0].streamPath != "live/a" {
 		t.Fatalf("intent not registered: %+v", snap)
 	}
-	if snap[0].segments != 1 {
-		t.Fatalf("segments = %d, want 1 (首段计入)", snap[0].segments)
+	if got := snap[0].segments.Load(); got != 1 {
+		t.Fatalf("segments = %d, want 1 (首段计入)", got)
 	}
 	if d := snap[0].deadline.Sub(before); d < time.Minute-2*time.Second || d > time.Minute+2*time.Second {
 		t.Fatalf("deadline offset = %v, want ~1m", d)
@@ -286,7 +288,7 @@ func TestAutoResumeTickSkipsIntentRemovedDuringTick(t *testing.T) {
 	p := newAutoResumeTestPlugin()
 	p.RecordConfig.AutoResume.Enable = true
 	now := time.Now()
-	p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1})
+	p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour)})
 	p.autoResumeTickWith(
 		func(string) bool { return false }, // 录制已结束
 		func(string) bool { // 模拟 /mp4/api/stop 在 tick 决策期间删除意图
