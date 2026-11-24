@@ -332,10 +332,28 @@ func (s *LocalStorage) DownloadTo(ctx context.Context, path, localPath string) e
 
 var _ Downloader = (*LocalStorage)(nil)
 
+// isUnsafeStorageRoot 报告存储根是否不适合作为删除范围：文件系统根，或进程
+// 工作目录。registry 在未配置 storage.local 时会默认注入 "."，这样得到的根
+// 就是 cwd；把 cwd 当作可删除范围，等于允许删除 cwd 下的任何文件（db/、logs/
+// 都在里面），「限定在存储根内」的保护就失效了。
+func isUnsafeStorageRoot(absRoot string) bool {
+	clean := filepath.Clean(absRoot)
+	if clean == filepath.Dir(clean) { // "/" 或 Windows 盘符根
+		return true
+	}
+	if wd, err := os.Getwd(); err == nil && clean == filepath.Clean(wd) {
+		return true
+	}
+	return false
+}
+
 func (s *LocalStorage) Delete(ctx context.Context, path string) error {
 	basePath, err := s.selectStoragePath()
 	if err != nil {
 		return err
+	}
+	if isUnsafeStorageRoot(basePath) {
+		return ErrInvalidObjectPath
 	}
 	// 删除是不可逆操作：路径同样来自 DB/API，越界时必须拒绝而不是删到
 	// basePath 之外（多段合并会用它清理原段对象）。
@@ -368,6 +386,9 @@ func (s *LocalStorage) DeleteFromStorageLevel(ctx context.Context, path string, 
 		return err
 	}
 	basePath := s.GetStoragePath(storageLevel)
+	if isUnsafeStorageRoot(basePath) {
+		return ErrInvalidObjectPath
+	}
 	root, err := os.OpenRoot(basePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -389,7 +410,7 @@ func (s *LocalStorage) RemoveWithin(p string) error {
 			continue
 		}
 		absBase, err := filepath.Abs(base)
-		if err != nil {
+		if err != nil || isUnsafeStorageRoot(absBase) {
 			continue
 		}
 		rel, err := filepath.Rel(absBase, p)

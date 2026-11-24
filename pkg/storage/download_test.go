@@ -229,6 +229,37 @@ func TestLocalStorageRemoveWithinRejectsSiblingPrefix(t *testing.T) {
 	}
 }
 
+// TestLocalStorageDeleteRefusesUnsafeRoot 钉住删除范围不能是进程 cwd 或文件
+// 系统根：registry 在未配置 storage.local 时默认注入 "."，根就是 cwd，此时
+// 「限定在存储根内」等于允许删除 cwd 下任何文件（db/、logs/ 都在里面）。
+func TestLocalStorageDeleteRefusesUnsafeRoot(t *testing.T) {
+	st, err := NewLocalStorage(map[string]any{"path": "."})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	if err := st.Delete(context.Background(), "m7s.db"); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("Delete with cwd root err = %v, want ErrInvalidObjectPath", err)
+	}
+	if err := st.DeleteFromStorageLevel(context.Background(), "m7s.db", 1); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("DeleteFromStorageLevel with cwd root err = %v, want ErrInvalidObjectPath", err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := st.RemoveWithin(filepath.Join(wd, "m7s.db")); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("RemoveWithin with cwd root err = %v, want ErrInvalidObjectPath", err)
+	}
+
+	rootStore, err := NewLocalStorage(map[string]any{"path": string(filepath.Separator)})
+	if err != nil {
+		t.Skipf("cannot construct filesystem-root store: %v", err)
+	}
+	if err := rootStore.Delete(context.Background(), "etc/passwd"); !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("Delete with filesystem root err = %v, want ErrInvalidObjectPath", err)
+	}
+}
+
 // TestLocalStorageDownloadToNotFound 源对象不存在时必须映射为 ErrFileNotFound，
 // 且不得留下空的目标文件。
 func TestLocalStorageDownloadToNotFound(t *testing.T) {
