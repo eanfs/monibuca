@@ -103,6 +103,19 @@ type Discarder interface {
 	Discard() error
 }
 
+// Downloader 是 Storage 的可选能力：把对象下载到指定本地路径。
+//
+// 它不是 Storage 的必选方法——只有能把对象取回本地的后端才实现（local 与 s3）。
+// 调用方用类型断言探测：st, ok := storage.(Downloader)。用于需要让本地进程
+// （如 ffmpeg）直接读取远端对象的场景，例如录制多段合并。
+type Downloader interface {
+	// DownloadTo 把 path 指向的对象下载到本地路径 localPath。
+	//
+	// 目标已存在时覆盖。源对象不存在必须返回 ErrFileNotFound；失败时不得留下
+	// 半成品文件，否则调用方会把残缺数据当成完整对象继续处理。
+	DownloadTo(ctx context.Context, path, localPath string) error
+}
+
 // FileInfo 文件信息
 type FileInfo struct {
 	Name         string    `json:"name"`

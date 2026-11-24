@@ -234,6 +234,42 @@ func (s *LocalStorage) OpenFile(ctx context.Context, path string) (File, error) 
 	return &LocalFile{file}, nil
 }
 
+// DownloadTo 把本地存储中的对象复制到调用方指定的本地路径。
+// 实现 storage.Downloader，供录制多段合并等需要本地文件句柄的场景使用。
+// 源文件不存在返回 ErrFileNotFound；失败时删除半成品目标文件。
+func (s *LocalStorage) DownloadTo(ctx context.Context, path, localPath string) error {
+	basePath, err := s.selectStoragePath()
+	if err != nil {
+		return err
+	}
+
+	src, err := os.Open(filepath.Join(basePath, path))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to open source file: %w", err)
+	}
+	defer src.Close()
+
+	dst, err := os.Create(localPath)
+	if err != nil {
+		return fmt.Errorf("failed to create local file: %w", err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		os.Remove(localPath)
+		return fmt.Errorf("failed to copy file: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		os.Remove(localPath)
+		return fmt.Errorf("failed to close local file: %w", err)
+	}
+	return nil
+}
+
+var _ Downloader = (*LocalStorage)(nil)
+
 func (s *LocalStorage) Delete(ctx context.Context, path string) error {
 	basePath, err := s.selectStoragePath()
 	if err != nil {
