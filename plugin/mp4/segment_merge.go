@@ -576,9 +576,9 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 	}
 	if useLocal {
 		t.removeSegmentSidecars(localBase, localRel)
-		// 余段的对象与 DB 行已在上一步删除，但它们的恢复 sidecar 不在
-		// record_streams 里，必须按段各自解析路径清理，否则启动恢复会按旧索引
-		// 为已删除的路径重新插行（收敛路径已这样做）。
+		// 余段的对象（keepsegments=true 时保留）与 DB 行已在上一步处理，但它们的
+		// 恢复 sidecar 不在 record_streams 里，必须按段各自解析路径清理，否则启动
+		// 恢复会按旧索引为已删除的路径重新插行（收敛路径已这样做）。
 		t.removeDeletedSegmentSidecars(storages[0].(*storage.LocalStorage), segs[1:])
 	}
 	return nil
