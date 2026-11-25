@@ -41,6 +41,11 @@ const mergeRecordType = "mp4"
 // 不会重复拼接；调用方据此把请求重登记到待合并表，其余错误不重试。
 var errMergeNotCommitted = errors.New("segment merge: first segment replaced but DB not committed")
 
+// errMergeMarkerCorrupt 表示首段旁的 .merge.json 存在但内容无法解析。它不是
+// 存储层错误（文件成功读到了），不能按 stage=download 发存储告警；调用方只记
+// Error 并跳过本次合并，交人工核对/删除标记。
+var errMergeMarkerCorrupt = errors.New("segment merge: merge marker corrupt")
+
 // mergeStageError 给「存储层/DB 失败」标注发生阶段（download/produce/commit/
 // delete）。C1 的告警分类依赖它：只有这些错误才发 AlarmStorageException；
 // ffmpeg/ffprobe/标记不匹配等属于内容或配置问题，只记 Error 日志。
@@ -446,6 +451,13 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 	// 不能因磁盘紧张或临时目录不可用而被拒绝。
 	marker, err := t.readMergeMarker(ctx, storages[0], first)
 	if err != nil {
+		if errors.Is(err, errMergeMarkerCorrupt) {
+			// 标记损坏不是存储故障（读取成功、解析失败），不能进存储告警；
+			// 只记 Error 并跳过，等待人工处置标记文件后再合并。
+			t.Error("segment merge: merge marker corrupt, skipping merge",
+				"streamPath", t.streamPath, "filePath", first.FilePath, "error", err)
+			return nil
+		}
 		return fmt.Errorf("segment merge: 读取合并标记失败: %w", mergeStage(mergeStageDownload, err))
 	}
 	if marker != nil {
@@ -564,6 +576,10 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 	}
 	if useLocal {
 		t.removeSegmentSidecars(localBase, localRel)
+		// 余段的对象与 DB 行已在上一步删除，但它们的恢复 sidecar 不在
+		// record_streams 里，必须按段各自解析路径清理，否则启动恢复会按旧索引
+		// 为已删除的路径重新插行（收敛路径已这样做）。
+		t.removeDeletedSegmentSidecars(storages[0].(*storage.LocalStorage), segs[1:])
 	}
 	return nil
 }
@@ -686,7 +702,7 @@ func (t *SegmentMergeTask) readMergeMarker(ctx context.Context, st storage.Stora
 	}
 	var marker segmentMergeMarker
 	if err := json.Unmarshal(data, &marker); err != nil {
-		return nil, fmt.Errorf("decode merge marker: %w", err)
+		return nil, fmt.Errorf("%w: decode merge marker: %w", errMergeMarkerCorrupt, err)
 	}
 	return &marker, nil
 }

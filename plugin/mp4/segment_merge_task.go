@@ -112,8 +112,9 @@ type SegmentMergeQueue struct {
 // 失败语义：
 //   - collect 出错：记 Warn、不入队，也不占用去重槽位（下次请求可正常重试）；
 //   - 段数超过上限：记 Warn 并跳过（防止异常数据拉起几十次下载/超长 ffmpeg）；
-//   - 段数超过本次意图的 expected：记 Warn 并跳过（分片链/上一场会话/同流另一路
-//     录制，不得拼接并删除它们）；
+//   - 段数与本次意图的 expected 不一致（多于或少于）：记 Warn 并跳过（多于
+//     说明分片链/上一场会话/同流另一路录制，少于说明最后一段未定稿，都不得
+//     拼接并删除它们）；
 //   - shouldMerge 为假（段不足/存储类型不一致等）：属于正常情况，Debug 级别，
 //     不入队，同样不占用槽位；
 //   - 同一 streamPath 已在合并中：本次丢弃（同流串行），Warn 级可见；触发层的
@@ -172,9 +173,15 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		return
 	}
 	if !shouldMergeInBaseDir(segs, req.baseDir) {
+		if mergeCodecFieldsUnverifiable(segs) {
+			// 所有段两侧编码都为空：确定性永不合并（无法验证一致性），
+			// 默认日志级别必须可见，不能埋进 Debug。
+			q.Warn("segment merge skipped: audio/video codec fields are all empty, cannot verify consistency",
+				"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir)
+			return
+		}
 		q.Debug("segment merge skipped: insufficient or inconsistent segments",
-			"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir,
-			"codecFieldsUnverifiable", mergeCodecFieldsUnverifiable(segs))
+			"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir)
 		return
 	}
 

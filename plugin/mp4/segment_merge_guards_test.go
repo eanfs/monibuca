@@ -80,6 +80,110 @@ func TestMergeRejectsUnverifiableCodecFields(t *testing.T) {
 	}
 }
 
+// TestTickPendingMergeForwardsBaseDirToEnqueue 钉住 Important-1：tick 构造
+// mergeRequest 时必须把条目里的 baseDir 透传给 Enqueue。漏传会让 Enqueue 与
+// 执行前的目录守卫拿到空字符串（守卫恒真），foreign baseDir 的段会被合并并删除。
+//
+// 这里走 tickPendingMerges + **真实 Enqueue**（两侧 collect 都注入），删掉
+// `baseDir: e.baseDir` 时 foreign 子用例会变成入队一条而变红。
+func TestTickPendingMergeForwardsBaseDirToEnqueue(t *testing.T) {
+	now := time.Now()
+	camSegs := mergeableTestSegments() // cam/a-*.mp4
+	otherSegs := []m7s.RecordStream{
+		{FilePath: "other/a-001.mp4", StorageType: "s3", Type: "mp4", AudioCodec: "aac", VideoCodec: "h264"},
+		{FilePath: "other/a-002.mp4", StorageType: "s3", Type: "mp4", AudioCodec: "aac", VideoCodec: "h264"},
+	}
+	cases := []struct {
+		name string
+		segs []m7s.RecordStream
+		want int
+	}{
+		{"foreign base dir rejected", otherSegs, 0},
+		{"matching base dir accepted", camSegs, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPendingMergeTestPlugin()
+			h := newMergeQueueHarness()
+			h.collectReturns(tc.segs)
+			p.pendingMerges.put(pendingMerge{
+				streamPath: "cam/a",
+				since:      now.Add(-time.Hour),
+				until:      now,
+				expected:   2,
+				baseDir:    "cam",
+				deadline:   now.Add(time.Minute),
+			})
+
+			p.tickPendingMerges(now,
+				func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
+					return tc.segs, nil
+				},
+				h.queue.Enqueue,
+			)
+
+			if h.collectCalls != 1 {
+				t.Fatalf("real Enqueue collect calls = %d, want 1 (tick must forward the request)", h.collectCalls)
+			}
+			if len(h.enqueued) != tc.want {
+				t.Fatalf("enqueued = %d, want %d (baseDir from the pending entry must reach Enqueue)", len(h.enqueued), tc.want)
+			}
+			if tc.want == 1 && h.enqueued[0].baseDir != "cam" {
+				t.Fatalf("enqueued task baseDir = %q, want cam", h.enqueued[0].baseDir)
+			}
+		})
+	}
+}
+
+// TestMergeCorruptMarkerSkipsWithoutStorageAlarm 钉住 Minor-1：标记文件存在但
+// JSON 解析失败不是存储层故障（文件已成功读到）——只记 Error 并跳过，不包
+// stage=download（否则会发存储告警），也绝不改动任何段/DB。
+func TestMergeCorruptMarkerSkipsWithoutStorageAlarm(t *testing.T) {
+	task, db, _, segs, seg1, seg2 := newLocalSidecarMerge(t)
+	capture := &logCapture{}
+	task.Logger = slog.New(capture)
+	if err := os.WriteFile(seg1+mergeMarkerSuffix, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("corrupt marker must skip the merge, not fail it: %v", err)
+	}
+	if _, ok := capture.find(slog.LevelError, "corrupt"); !ok {
+		t.Fatal("corrupt marker must be reported at Error level")
+	}
+	if got, err := os.ReadFile(seg1); err != nil || string(got) != "ab" {
+		t.Fatalf("first segment modified: content=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(seg2); err != nil {
+		t.Fatalf("second segment must survive a corrupt marker: %v", err)
+	}
+	if visible := visibleMergeRecords(t, db, "cam/local"); len(visible) != 2 {
+		t.Fatalf("visible records = %d, want both segments untouched", len(visible))
+	}
+}
+
+// TestMergeQueueWarnsWhenCodecFieldsUnverifiable 钉住 Minor-3：所有段两侧编码都
+// 为空时是「确定性永不合并」，默认日志级别必须能看到（Warn），不能只记 Debug。
+func TestMergeQueueWarnsWhenCodecFieldsUnverifiable(t *testing.T) {
+	h := newMergeQueueHarness()
+	capture := &logCapture{}
+	h.queue.Logger = slog.New(capture)
+	h.collectReturns([]m7s.RecordStream{
+		{FilePath: "cam/a-001.mp4", StorageType: "s3", Type: "mp4"},
+		{FilePath: "cam/a-002.mp4", StorageType: "s3", Type: "mp4"},
+	})
+
+	h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now(), expected: 2})
+
+	if len(h.enqueued) != 0 {
+		t.Fatalf("enqueued = %d, want 0 when codec fields are unverifiable", len(h.enqueued))
+	}
+	if _, ok := capture.find(slog.LevelWarn, "all empty"); !ok {
+		t.Fatal("unverifiable codec fields must be reported at Warn level")
+	}
+}
+
 // TestMergeQueueRequiresExactExpected 钉住 A2：条数判据是严格相等，多一段（分片
 // 链/外来会话）与少一段（最后一段未定稿）都必须跳过，且不占用去重槽位。
 //

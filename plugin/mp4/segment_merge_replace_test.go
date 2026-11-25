@@ -1099,22 +1099,27 @@ func newLocalSidecarMerge(t *testing.T) (*SegmentMergeTask, *gorm.DB, *storage.L
 	return task, db, local, segs, seg1, seg2
 }
 
-// TestMergeLocalRemovesSegmentSidecars 钉住 M9：正常合并成功后清理首段遗留的
-// .m7sidx / .m7sidx.recovering，否则启动恢复会按旧索引为同一路径再插一行。
+// TestMergeLocalRemovesSegmentSidecars 钉住 M9：正常合并成功后清理首段与余段
+// 遗留的 .m7sidx / .m7sidx.recovering，否则启动恢复会按旧索引为同一路径再插一行
+// （余段的对象与 DB 行已删，残留 sidecar 会凭空复活一条记录）。
 func TestMergeLocalRemovesSegmentSidecars(t *testing.T) {
 	task, db, _, segs, seg1, seg2 := newLocalSidecarMerge(t)
-	for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
-		if err := os.WriteFile(seg1+suffix, []byte("idx"), 0o644); err != nil {
-			t.Fatal(err)
+	for _, base := range []string{seg1, seg2} {
+		for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
+			if err := os.WriteFile(base+suffix, []byte("idx"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
 	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
 		t.Fatalf("mergeAndReplace: %v", err)
 	}
-	for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
-		if _, err := os.Stat(seg1 + suffix); !os.IsNotExist(err) {
-			t.Fatalf("sidecar %q must be removed (err = %v)", suffix, err)
+	for _, base := range []string{seg1, seg2} {
+		for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
+			if _, err := os.Stat(base + suffix); !os.IsNotExist(err) {
+				t.Fatalf("sidecar %q must be removed (err = %v)", base+suffix, err)
+			}
 		}
 	}
 	if _, err := os.Stat(seg2); !os.IsNotExist(err) {

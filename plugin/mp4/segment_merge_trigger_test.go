@@ -700,8 +700,9 @@ func TestPendingMergeConcurrentSegmentCount(t *testing.T) {
 }
 
 // TestTickPendingMergesWaitsForActiveRecording 钉住 B1 的活跃录制语义：只要该流
-// 仍有录制任务，无论条目是否到期都保留并把 deadline 刷新到 now+SettleTimeout
-// （记 Debug、不消耗 retried），绝不收集/入队——在录时合并会与写侧抢同一批文件。
+// 仍有录制任务，条目一律保留、绝不收集/入队——在录时合并会与写侧抢同一批文件。
+// 续期只在 deadline 真正到期时发生（未到期时连续两次 Tick 不增加 renewals），
+// 否则 12 次上限会在约 1 分钟内耗尽，与「约 2 小时」的设计不符。
 func TestTickPendingMergesWaitsForActiveRecording(t *testing.T) {
 	env := newRecordingTestEnv(t)
 	p := env.plugin
@@ -731,56 +732,51 @@ func TestTickPendingMergesWaitsForActiveRecording(t *testing.T) {
 	if !p.hasActiveRecording(env.pub.StreamPath) {
 		t.Fatal("test setup: recording job should be active")
 	}
+	noCollect := func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
+		t.Fatal("must not collect while recording is active")
+		return nil, nil
+	}
+	noEnqueue := func(mergeRequest) { t.Fatal("must not enqueue while recording is active") }
+
+	// 未到期 + 仍活跃：直接保留，**不续期、不计数**。两次 Tick 间隔 5s 的
+	// 场景钉住「续期计数只在 deadline 真正到期时才增加」——每个 Tick 都计数会
+	// 让 12 次预算在 1 分钟内耗尽，与「约 2 小时」的设计不符。
+	deadline := now.Add(10 * time.Minute)
 	p.pendingMerges.put(pendingMerge{
 		streamPath: env.pub.StreamPath,
 		since:      now.Add(-time.Minute),
 		until:      now,
 		expected:   2,
-		deadline:   now.Add(10 * time.Minute), // 未到期
+		deadline:   deadline, // 未到期
 	})
-	p.tickPendingMerges(now,
-		func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
-			t.Fatal("must not collect while recording is active and not expired")
-			return nil, nil
-		},
-		func(mergeRequest) { t.Fatal("must not enqueue while recording is active") },
-	)
+	p.tickPendingMerges(now, noCollect, noEnqueue)
+	p.tickPendingMerges(now.Add(5*time.Second), noCollect, noEnqueue)
 	if n := len(p.pendingMerges.snapshot()); n != 1 {
 		t.Fatalf("entry count = %d, want 1 (active recording must keep it)", n)
 	}
-	// B1：活跃时 deadline 必须刷新到 now+SettleTimeout（不消耗 retried）。
 	e := assertPendingMerge(t, p)
-	if want := now.Add(p.RecordConfig.AutoResume.Merge.SettleTimeout); !e.deadline.Equal(want) {
-		t.Fatalf("deadline = %v, want refreshed to %v while recording", e.deadline, want)
+	if !e.deadline.Equal(deadline) {
+		t.Fatalf("deadline = %v, want unchanged %v before it expires", e.deadline, deadline)
+	}
+	if e.renewals != 0 {
+		t.Fatalf("renewals = %d, want 0 while the deadline has not expired", e.renewals)
 	}
 	if e.retried != 0 {
-		t.Fatalf("retried = %d, want 0 (refreshing deadline must not consume retries)", e.retried)
-	}
-	if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
-		t.Fatal("failed to clear the entry")
+		t.Fatalf("retried = %d, want 0 (keeping an active entry must not consume retries)", e.retried)
 	}
 
-	// 已过 deadline + 仍活跃：B1 取消「到期即使在录也入队」，必须保留并刷新。
-	p.pendingMerges.put(pendingMerge{
-		streamPath: env.pub.StreamPath,
-		since:      now.Add(-time.Minute),
-		until:      now,
-		expected:   2,
-		deadline:   now.Add(-time.Second), // 已到期
-	})
-	p.tickPendingMerges(now,
-		func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
-			t.Fatal("must not collect while recording is active, even after deadline")
-			return nil, nil
-		},
-		func(mergeRequest) { t.Fatal("must not enqueue while recording is active, even after deadline") },
-	)
+	// 到期后再 Tick：仍活跃 → 保留并续期一次（计数 +1），deadline 推到新时刻。
+	expiredAt := deadline.Add(time.Minute)
+	p.tickPendingMerges(expiredAt, noCollect, noEnqueue)
 	if n := len(p.pendingMerges.snapshot()); n != 1 {
 		t.Fatalf("entry count = %d, want 1 (expired + active must still be kept)", n)
 	}
 	e = assertPendingMerge(t, p)
-	if want := now.Add(p.RecordConfig.AutoResume.Merge.SettleTimeout); !e.deadline.Equal(want) {
+	if want := expiredAt.Add(p.RecordConfig.AutoResume.Merge.SettleTimeout); !e.deadline.Equal(want) {
 		t.Fatalf("expired entry deadline = %v, want refreshed to %v", e.deadline, want)
+	}
+	if e.renewals != 1 {
+		t.Fatalf("renewals = %d, want 1 after the first renewal at expiry", e.renewals)
 	}
 }
 

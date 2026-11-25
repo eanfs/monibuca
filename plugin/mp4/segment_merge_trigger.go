@@ -185,9 +185,11 @@ func (s *pendingMergeStore) renewDeadline(streamPath string, gen uint64, deadlin
 	return e.renewals, true
 }
 
-// keepPendingMergeWhileRecording 处理「该流仍在录制」时的条目保留（B1）：
-// 未达续期上限则把 deadline 推到 now+SettleTimeout 并记 Debug；达到
+// keepPendingMergeWhileRecording 处理「该流仍在录制且 deadline 已到期」时的续期
+// （B1）：未达续期上限则把 deadline 推到 now+SettleTimeout 并记 Debug；达到
 // maxPendingMergeDeadlineRenewals 后删除条目并 Warn（交给人工），返回 false。
+// 调用方只在 deadline 真正到期时调用，因此续期次数与「真正延长的小时数」一致，
+// 不会被每 5s 一次的 Tick 快速消耗。
 // 返回 true 表示条目仍在表里、调用方应跳过本轮的收集/入队。
 func (p *MP4Plugin) keepPendingMergeWhileRecording(e pendingMerge, now time.Time) (kept bool) {
 	if e.renewals >= maxPendingMergeDeadlineRenewals {
@@ -299,10 +301,11 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 // 后的退避时刻（见 pendingMerge），到期前条目保留但不处理，也不消耗重登记次数。
 //
 // 判定顺序（B1）：退避 → 活跃录制 → deadline → 收集 → 入队。该流仍在录制时
-// **保留条目**并把 deadline 刷新到 now+SettleTimeout（记 Debug，不消耗 retried）；
-// 续期次数达到 maxPendingMergeDeadlineRenewals 后放弃条目并记 Warn（连续录制数天
-// 时不能永久驻留）。到期与活跃同时成立也保留——录制中途合并会与写侧抢同一批文件。
-// 不再有「settle 到期时即使在录也入队」的抢跑分支。
+// **保留条目**：deadline 未到期直接跳过（不续期、不计数）；deadline 已到期才把
+// 它刷新到 now+SettleTimeout 并累加续期次数（记 Debug，不消耗 retried）。续期
+// 次数达到 maxPendingMergeDeadlineRenewals 后放弃条目并记 Warn。到期与活跃同时
+// 成立也保留——录制中途合并会与写侧抢同一批文件。不再有「settle 到期时即使在录
+// 也入队」的抢跑分支。
 // 未到期、不活跃时：
 //   - 收集段（limit 与队列段数上限同语义，队列未注册时为 0）；
 //   - 段数 >= 2 且**严格等于**期望 → 入队（A2：多/少都说明归属不确定）；
@@ -340,10 +343,13 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 		if !e.retryAfter.IsZero() && now.Before(e.retryAfter) {
 			continue
 		}
-		// B1：该流仍在录制时保留条目，并把 deadline 推到 now+SettleTimeout
-		// （录制可能还要很久；deadline 不能用来抢跑合并）。续期有上限：连续录制
-		// 数天时条目不能永久驻留，超限放弃并告警，交给人工。
+		// B1：该流仍在录制时保留条目。deadline 未到期 → 直接跳过，**不续期、
+		// 不计数**（每个 Tick 都续期会让计数在 1 分钟内耗尽）；deadline 已到期
+		// 才续期一次并计数，超限放弃并告警，交给人工。
 		if p.hasActiveRecording(e.streamPath) {
+			if now.Before(e.deadline) {
+				continue
+			}
 			p.keepPendingMergeWhileRecording(e, now)
 			continue
 		}
@@ -424,7 +430,7 @@ func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(
 	p.Info("segment merge enqueued from pending table",
 		"streamPath", e.streamPath, "segments", count, "expected", e.expected,
 		"since", e.since, "until", e.until)
-	enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected, retried: e.retried})
+	enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected, baseDir: e.baseDir, retried: e.retried})
 	if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
 		// 入队期间条目已被删除（例如并发的 StopRecord 路径处理过）：只记 Debug，
 		// 同流的其它条目不受影响。
