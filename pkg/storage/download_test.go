@@ -9,6 +9,44 @@ import (
 	"testing"
 )
 
+// TestLocalStorageDownloadToFromStorageLevel 钉住 E8：主备两级部署里位于备用
+// 目录（storage_level=2）的段必须从备用目录下载；DownloadTo 等价于 level 1。
+//
+// 把实现退回 selectStoragePath（恒主目录）→ level=2 用例变红。
+func TestLocalStorageDownloadToFromStorageLevel(t *testing.T) {
+	primary := t.TempDir()
+	backup := t.TempDir()
+	if err := os.WriteFile(filepath.Join(backup, "b.mp4"), []byte("backup-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": primary, "backuppath": backup})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "copy.mp4")
+	if err := st.DownloadToFromStorageLevel(context.Background(), "b.mp4", dst, 2); err != nil {
+		t.Fatalf("DownloadToFromStorageLevel(level=2): %v", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "backup-content" {
+		t.Fatalf("downloaded content = %q err=%v", got, err)
+	}
+	if err := st.DownloadTo(context.Background(), "b.mp4", filepath.Join(t.TempDir(), "copy.mp4")); err == nil {
+		t.Fatal("DownloadTo (level=1) must not see a file that only exists in the backup dir")
+	}
+}
+
+// TestNewLocalStorageEmptyPathDefaultsToCwd 钉住 E7：空 path 按 "." 处理而不是
+// 创建失败（registry 未配置 storage.local 时的历史默认）。
+func TestNewLocalStorageEmptyPathDefaultsToCwd(t *testing.T) {
+	st, err := NewLocalStorage(map[string]any{})
+	if err != nil {
+		t.Fatalf("NewLocalStorage(empty path): %v", err)
+	}
+	if got := st.GetStoragePath(1); got != "." {
+		t.Fatalf("GetStoragePath(1) = %q, want \".\"", got)
+	}
+}
+
 // TestLocalStorageDownloadTo 验证 local 存储的 DownloadTo 把对象内容复制到
 // 调用方指定的本地路径（后续多段合并用它把片段准备到 ffmpeg 可读的位置）。
 func TestLocalStorageDownloadTo(t *testing.T) {
@@ -175,6 +213,29 @@ func TestLocalStorageRemoveWithinConfinesAbsolutePaths(t *testing.T) {
 	}
 	if _, statErr := os.Stat(inside); !os.IsNotExist(statErr) {
 		t.Fatalf("file inside storage dir should be deleted, stat err = %v", statErr)
+	}
+}
+
+// TestLocalStorageDeleteUsesPrimaryLevel 钉住 E1：Delete 等价于
+// DeleteFromStorageLevel(..., 1)，主备两级部署下也只删主存储目录的同一对象。
+//
+// 把委托的 level 改成 2 → 主目录文件不会被删除、调用返回 file not found。
+func TestLocalStorageDeleteUsesPrimaryLevel(t *testing.T) {
+	primary := t.TempDir()
+	backup := t.TempDir()
+	obj := filepath.Join(primary, "a.mp4")
+	if err := os.WriteFile(obj, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewLocalStorage(map[string]any{"path": primary, "backuppath": backup})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	if err := st.Delete(context.Background(), "a.mp4"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, statErr := os.Stat(obj); !os.IsNotExist(statErr) {
+		t.Fatalf("primary object should be deleted, stat err = %v", statErr)
 	}
 }
 

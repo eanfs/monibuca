@@ -11,6 +11,7 @@ import (
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"gorm.io/gorm"
 	"m7s.live/v5"
+	"m7s.live/v5/pkg/config"
 	"m7s.live/v5/pkg/storage"
 )
 
@@ -286,7 +287,7 @@ func TestDefaultLocalStorageLocateWithinAllowsRecordPath(t *testing.T) {
 
 func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 	mk := func(fp string) m7s.RecordStream {
-		return m7s.RecordStream{FilePath: fp, StorageType: "s3", Type: "mp4"}
+		return m7s.RecordStream{FilePath: fp, StorageType: "s3", Type: "mp4", AudioCodec: "aac", VideoCodec: "h264"}
 	}
 	withType := func(s m7s.RecordStream, typ string) m7s.RecordStream {
 		s.Type = typ
@@ -294,6 +295,18 @@ func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 	}
 	withStorage := func(s m7s.RecordStream, st string) m7s.RecordStream {
 		s.StorageType = st
+		return s
+	}
+	withAudio := func(s m7s.RecordStream, c string) m7s.RecordStream {
+		s.AudioCodec = c
+		return s
+	}
+	withVideo := func(s m7s.RecordStream, c string) m7s.RecordStream {
+		s.VideoCodec = c
+		return s
+	}
+	withLevel := func(s m7s.RecordStream, lvl string) m7s.RecordStream {
+		s.RecordLevel = lvl
 		return s
 	}
 	cases := []struct {
@@ -306,7 +319,7 @@ func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 		{"two same", []m7s.RecordStream{mk("a.mp4"), mk("b.mp4")}, true},
 		{"mixed storage", []m7s.RecordStream{mk("a.mp4"), withStorage(mk("b.mp4"), "local")}, false},
 		{"empty storage", []m7s.RecordStream{withStorage(mk("a.mp4"), ""), withStorage(mk("b.mp4"), "")}, false},
-		{"empty path", []m7s.RecordStream{{FilePath: "", StorageType: "s3", Type: "mp4"}, mk("b.mp4")}, false},
+		{"empty path", []m7s.RecordStream{{FilePath: "", StorageType: "s3", Type: "mp4", AudioCodec: "aac", VideoCodec: "h264"}, mk("b.mp4")}, false},
 		{"fmp4 excluded", []m7s.RecordStream{mk("a.mp4"), withType(mk("b.mp4"), "fmp4")}, false},
 		// 两条记录指向同一路径时，删除「其余段」会删掉刚合并好的首段文件。
 		{"duplicate path", []m7s.RecordStream{mk("a.mp4"), mk("a.mp4")}, false},
@@ -314,6 +327,13 @@ func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 		// 解析成同一个 rel，若去重放行就会删掉刚合并的产物）。
 		{"duplicate normalized path", []m7s.RecordStream{mk("./a.mp4"), mk("a.mp4")}, false},
 		{"duplicate slash path", []m7s.RecordStream{mk("cam//a.mp4"), mk("cam/a.mp4")}, false},
+		// A2/A3 守卫：high 级事件录像、编码字段缺失/不一致、跨目录都不得合并。
+		{"high event excluded", []m7s.RecordStream{mk("a.mp4"), withLevel(mk("b.mp4"), config.EventLevelHigh)}, false},
+		{"empty audio codec", []m7s.RecordStream{withAudio(mk("a.mp4"), ""), withAudio(mk("b.mp4"), "")}, false},
+		{"empty video codec", []m7s.RecordStream{withVideo(mk("a.mp4"), ""), withVideo(mk("b.mp4"), "")}, false},
+		{"audio codec mismatch", []m7s.RecordStream{mk("a.mp4"), withAudio(mk("b.mp4"), "opus")}, false},
+		{"video codec mismatch", []m7s.RecordStream{mk("a.mp4"), withVideo(mk("b.mp4"), "h265")}, false},
+		{"different directories", []m7s.RecordStream{mk("cam/a.mp4"), mk("other/b.mp4")}, false},
 	}
 	for _, tc := range cases {
 		if got := shouldMerge(tc.segs); got != tc.want {

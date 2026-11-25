@@ -64,8 +64,8 @@ func (h *mergeQueueHarness) collectReturns(segs []m7s.RecordStream) {
 // mergeableTestSegments 造一组 shouldMerge 为真、路径互不相同的段。
 func mergeableTestSegments() []m7s.RecordStream {
 	return []m7s.RecordStream{
-		{FilePath: "cam/a-001.mp4", StorageType: "s3", Type: "mp4"},
-		{FilePath: "cam/a-002.mp4", StorageType: "s3", Type: "mp4"},
+		{FilePath: "cam/a-001.mp4", StorageType: "s3", Type: "mp4", AudioCodec: "aac", VideoCodec: "h264"},
+		{FilePath: "cam/a-002.mp4", StorageType: "s3", Type: "mp4", AudioCodec: "aac", VideoCodec: "h264"},
 	}
 }
 
@@ -220,6 +220,7 @@ func TestMergeQueueSkipsTooManySegments(t *testing.T) {
 		for i := range segs {
 			segs[i] = m7s.RecordStream{
 				FilePath: fmt.Sprintf("cam/a-%03d.mp4", i), StorageType: "s3", Type: "mp4",
+				AudioCodec: "aac", VideoCodec: "h264",
 			}
 		}
 		return segs
@@ -269,6 +270,7 @@ func insertMergeTestSegments(t *testing.T, db *gorm.DB, n int, since time.Time) 
 			StreamPath:  "cam/a",
 			FilePath:    fmt.Sprintf("cam/a-%03d.mp4", i),
 			StorageType: "s3", Type: "mp4",
+			AudioCodec: "aac", VideoCodec: "h264",
 			StartTime: start, EndTime: start.Add(30 * time.Second),
 		}).Error; err != nil {
 			t.Fatalf("insert segment %d: %v", i, err)

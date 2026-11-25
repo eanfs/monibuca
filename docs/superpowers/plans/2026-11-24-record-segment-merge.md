@@ -464,3 +464,52 @@ xde-installer 模板在 `autoresume` 下补：
   队列注册时一次性清理超过 24h 的 `m7s-merge-*`。
 - **ffmpeg 缺失的降级**：`Start` 时 `LookPath(Merge.FFmpegPath)` 失败只告警一次
   并整体关闭合并（不注册队列），不影响录制。
+
+## 三轴评审后的守卫与单位修正（终审第二轮）
+
+code-review / review-pr / simplify 三轴评审后按控制方裁定补齐以下守卫；全部
+「守卫失败只跳过，绝不删任何行/对象」：
+
+- **A1 `duration` 单位修正（Critical）**：`record_streams.duration` 是毫秒
+  （录制路径写 `AbsTime.Milliseconds()`，恢复路径按 `duration * time.Millisecond`
+  反推）。合并曾写入秒，列表时长会缩小 1000 倍；统一改为 `durationMillis`
+  （整毫秒截断、负数归零、超出 uint32 饱和），标记里的 `expected_duration`
+  仍是浮点秒（协议字段不变）。
+- **A2 段归属守卫（Critical）**：`shouldMerge` 增加 `record_level != high`
+  （事件录像不可自动删除）、编码字段非空且全等、同类目录；入队要求窗口内段数
+  与录制意图期望**严格相等**（多于/少于都跳过），并追加「所有段落在本次录制
+  输出目录（`baseDir`）下」的校验。执行前按同一窗口复核有序段 ID。
+- **A3 实际编码参数校验**：对象分支下载后、本地分支替换前用 ffprobe 比对
+  `codec_name/width/height/sample_rate/channels`；不一致即放弃（不写标记、不
+  替换首段、不删余段、不改 DB）。ffprobe 缺失/解析失败只退化为编码字段比对，
+  不阻断合并。
+- **A4 标记身份核对**：`markerCoversFirstSegment` 同时比对首段 `id`、`file_path`
+  与 `end_time`；收敛（`convergeMerge`）只删除标记覆盖且身份完全一致
+  （`file_path` + `end_time`）的段，当前集合里标记之外的新段一律保留。
+- **A5 收集排序**：`start_time ASC, id ASC`，同起始时间按 ID 稳定排序，保证
+  合并顺序与标记顺序确定。
+- **B1 活跃录制不抢跑**：看护 Tick 发现同流仍在录制时，把该条目 deadline 续到
+  `now + max(settletimeout, 1m)` 并保留（不收集、不入队）。
+- **B2 任务侧跳过必须重登记**：待合并条目在入队时已从表里删除，任务因「同流
+  又在录制」或「段集合变化」跳过时必须把同一窗口重新登记，否则这一场合并
+  静默永久丢失；重登记与「DB 未提交收敛」共用上限（3 次 × 1 分钟）。
+- **B3 旧意图无条件 take**：覆盖旧意图时的 take + 待合并登记发生在
+  `autoresume.enable` / `duration<=0` 早退之前——关闭自动续录不能让上一场
+  已结束的录制丢掉合并机会。
+- **B5 无合并能力不登记**：队列未注册（ffmpeg 缺失/注册被拒）时跳过待合并
+  登记，避免条目到期后只剩一条放弃日志。
+- **B7 恢复扫描跳过合并临时目录**：索引恢复的两处目录遍历都跳过
+  `m7s-merge-*`，避免把合并中间产物当录像恢复。
+- **C1 告警只给存储/DB 错误**：失败按阶段（download/produce/commit/delete）
+  标注，只有存储层/DB 错误发 `AlarmStorageException` 且 description 带
+  `stage=`；ffmpeg/ffprobe/编码参数/标记不匹配只记 Error 日志。
+- **D1 磁盘空间检查可注入**：`GetDiskFreeBytes` 抽成队列的 `diskFree`，本地与
+  对象分支各自有「空间不足时不写标记、不动首段」的用例；对象分支在创建临时
+  目录后、任何下载之前检查。
+- **E 存储接口收敛**：`LocalStorage.Delete` 委托 `DeleteFromStorageLevel(level=1)`；
+  新增 `DeleteObject`（绝对路径走 `RemoveWithin`、相对路径按 level）与
+  `DownloadToFromStorageLevel`；API 删除与合并删段共用同一入口；
+  `ErrInvalidObjectPath` 映射为独立摘要，不再被报成「存储暂时不可用」。
+- **F3 空窗口 clamp**：显式 cutoff 早于本场起点时取
+  `until = it.since - segmentLookbackSlack - 1ns`（真正空窗口）；只 clamp 到
+  `since` 仍会收进 `[since-容差, since)` 的段，前移到 `now` 则会收进新会话的段。

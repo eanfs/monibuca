@@ -33,10 +33,14 @@ type mergeRequest struct {
 	// 由延迟闭包以 INSERT 补写时 created_at 是补写时刻而非开片时刻，可能晚于
 	// until，使该段被自己的窗口排除（仅此路径）。
 	until time.Time
-	// expected 是本次录制意图应产生的段数（0=未知）。窗口内实际段数超过它，说明
-	// 收进了不属于本次意图的段（显式 fragment 分片链、上一场会话、同流并发的另一
-	// 路录制），此时合并会拼接并删除用户没打算合并的文件。
+	// expected 是本次录制意图应产生的段数（0=未知）。窗口内实际段数不等于它，
+	// 说明收进了不属于本次意图的段（显式 fragment 分片链、上一场会话、同流并发
+	// 的另一路录制）或漏了段；此时合并会拼接并删除用户没打算合并的文件，必须
+	// 严格跳过（宁可不合，不可错合）。
 	expected int
+	// baseDir 是本次录制意图的输出目录（conf.FilePath 规范化后）。非空且不是 "."
+	// 时要求所有段都落在该目录下，作为段归属守卫的一部分。0 值表示未指定。
+	baseDir string
 	// retried 是本次请求因「首段已替换但 DB 未提交」重新登记的累计次数（0=首次）。
 	// 重登记有上限（maxMergeRequeueAttempts）：标记损坏或 DB 长期故障时，无限重试
 	// 只会每轮重复 Error 并占用合并名额，必须在超限后交给人工处置。
@@ -83,6 +87,14 @@ type SegmentMergeQueue struct {
 	// storageResolver 可注入存储解析实现（测试用）；nil 时走
 	// plugin.Server.GetStorageForType。生产不需要设置。
 	storageResolver func(storageType string) (storage.Storage, error)
+
+	// diskFree 可注入磁盘可用空间查询（测试用）；nil 时走
+	// storage.GetDiskFreeBytes。生产不需要设置。
+	diskFree func(dir string) (uint64, error)
+
+	// probeStreams 可注入 ffprobe 参数读取（测试用）；nil 时走 probeMergeStreams。
+	// 用于在不依赖真实 ffprobe 的情况下覆盖「编码参数不一致」分支。
+	probeStreams func(ctx context.Context, ffmpegPath, file string) ([]mergeStreamInfo, error)
 
 	// inflight 记录正在合并的 streamPath → 占用该槽位的任务指针。
 	// 值是任务指针而非哨兵：释放时用 CompareAndDelete 比对归属，避免「陈旧释放」
@@ -151,17 +163,17 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 			"streamPath", req.streamPath, "segments", len(segs), "limit", limit)
 		return
 	}
-	// 段数超出本次录制意图的期望：窗口里混进了显式 fragment 分片链产生的段、
-	// 上一场会话的段，或同流并发的另一路录制。合并会拼接并删除它们，因此宁可
-	// 放弃（用户显式配置的分片必须原样保留）。不入队、不占槽位。
-	if req.expected > 0 && len(segs) > req.expected {
-		q.Warn("segment merge skipped: segments exceed recording intent — fragment chain or foreign session",
+	// 段数必须与本次录制意图的期望严格相等（A2）：多出说明窗口里混进了显式
+	// fragment 分片链、上一场会话或同流并发的另一路录制；不足说明最后一段尚未
+	// 定稿。两种情况下合并都会拼接/删除不属于本次意图的内容，宁可跳过。
+	if req.expected > 0 && len(segs) != req.expected {
+		q.Warn("segment merge skipped: segments do not match recording intent — fragment chain, foreign session, or unsettled segment",
 			"streamPath", req.streamPath, "segments", len(segs), "expected", req.expected)
 		return
 	}
-	if !shouldMerge(segs) {
+	if !shouldMergeInBaseDir(segs, req.baseDir) {
 		q.Debug("segment merge skipped: insufficient or inconsistent segments",
-			"streamPath", req.streamPath, "segments", len(segs))
+			"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir)
 		return
 	}
 
@@ -173,6 +185,7 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		since:      req.since,
 		until:      req.until,
 		expected:   req.expected,
+		baseDir:    req.baseDir,
 		retried:    req.retried,
 		segments:   segs,
 		done:       make(chan struct{}),
@@ -290,6 +303,8 @@ type SegmentMergeTask struct {
 	until time.Time
 	// expected 是入队时记录的期望段数，重登记收敛时原样带回。
 	expected int
+	// baseDir 是本次录制意图的输出目录，执行前按它复核每段归属。
+	baseDir string
 	// retried 是已因「首段已替换但 DB 未提交」重新登记的累计次数，重登记时 +1
 	// 并原样带回，达到 maxMergeRequeueAttempts 后放弃（见 requeueNotCommittedMerge）。
 	retried  int
@@ -344,7 +359,7 @@ func sameSegmentIDs(a, b []m7s.RecordStream) bool {
 //
 // 期间新增段（显式 fragment 分片、下一场会话、并发写库）或删除段都意味着「本次
 // 合并覆盖哪些文件」已不确定；此时放弃本次合并：不下载、不替换、不删任何对象，
-// 也不重新登记（触发层会为下一场重新登记）。
+// 并把同一窗口重新登记，由下一轮按最新集合重试（B2）。
 func (t *SegmentMergeTask) confirmSegments() bool {
 	collect, db, ok := t.queue.segmentSource()
 	if !ok {
@@ -406,12 +421,20 @@ func (t *SegmentMergeTask) Go() error {
 	// 替换首段前确认该流当前没有再录：新一段正在写入时合并会与录制抢同一批
 	// 文件（首段被改名覆盖），且新段内容不在本次窗口内。plugin 为空（单测直接
 	// 构造的任务）时跳过该检查。
+	//
+	// 跳过时必须把同一窗口重新放回待合并表（B2）：条目在入队时已被 Tick 删除，
+	// 不重登记就会让这一场的合并静默永久丢失。重登记与「DB 未提交」共用同一
+	// helper（retried/retryAfter 上限与超限 Error）。
 	if t.queue.plugin != nil && t.queue.plugin.hasActiveRecording(t.streamPath) {
-		t.Warn("segment merge skipped: stream is recording again, skip merge",
+		t.Warn("segment merge skipped: stream is recording again, re-queued",
 			"streamPath", t.streamPath, "since", t.since, "until", t.until)
+		t.requeueMerge(mergeRequeueReasonRecording)
 		return nil
 	}
 	if !t.confirmSegments() {
+		// 段集合在入队后变化：本次合集的归属已不确定，跳过（不下载、不替换、
+		// 不删对象），并把同一窗口重新登记供下一轮按最新集合重试（B2）。
+		t.requeueMerge(mergeRequeueReasonSetChanged)
 		return nil
 	}
 
@@ -427,10 +450,14 @@ func (t *SegmentMergeTask) Go() error {
 			// 首段已被合并产物替换（本地 rename / 对象上传成功），只是 DB 事务
 			// 没提交。标记文件仍在，消费同一窗口重试即可收敛、不会重复拼接；
 			// 其它失败不重登记（重试不安全）。
-			t.requeueNotCommittedMerge()
+			t.requeueMerge(mergeRequeueReasonNotCommitted)
 		}
-		m7s.RaiseUploadAlarm(t.queue.pluginDB(), config.AlarmStorageException,
-			"segment merge failed", t.streamPath, filePath, err.Error())
+		// C1：只有存储层/DB 错误才发存储告警（description 带阶段）；
+		// ffmpeg/ffprobe/编码参数/标记不匹配等只保留上面的 Error 日志。
+		if stage, ok := mergeStageOf(err); ok {
+			m7s.RaiseUploadAlarm(t.queue.pluginDB(), config.AlarmStorageException,
+				"segment merge failed", t.streamPath, filePath, "stage="+stage+": "+err.Error())
+		}
 	}
 	return nil
 }

@@ -400,10 +400,12 @@ func TestRegisterResumeIntentCutoffExcludesNewSegments(t *testing.T) {
 }
 
 // TestTrackPendingMergeUntilClampsToSince 钉住验收补丁：显式 until 早于本场起点时
-// clamp 到 since（空窗口，跳过本场合并、数据完整保留），不得前移到 now——那会把新
-// 会话的段重新收进来。零值 until（意图结束点）仍按既有语义取登记时刻。
+// clamp 成真正空的窗口（until = since - 回看容差 - 1ns；收集条件是
+// created_at >= since-容差 且 <= until），不得前移到 now——那会把新会话的段重新
+// 收进来。零值 until（意图结束点）仍按既有语义取登记时刻。
 //
-// 把 clamp 改回 `until = now` → 第一条断言变红。
+// 把 clamp 改回 `until = now` → 第一条断言变红；改回 `until = since` → 空窗口
+// 断言变红（[since-2s, since) 的段仍会被收进本场）。
 func TestTrackPendingMergeUntilClampsToSince(t *testing.T) {
 	p := newPendingMergeTestPlugin()
 	since := time.Now().Add(-time.Hour)
@@ -412,8 +414,12 @@ func TestTrackPendingMergeUntilClampsToSince(t *testing.T) {
 	before := time.Now()
 	p.trackPendingMergeUntil(it, since.Add(-time.Minute))
 	e := assertPendingMerge(t, p)
-	if !e.until.Equal(since) {
-		t.Fatalf("until = %v, want clamp to since %v (empty window), got now=%v", e.until, since, before)
+	want := since.Add(-segmentLookbackSlack - time.Nanosecond)
+	if !e.until.Equal(want) {
+		t.Fatalf("until = %v, want empty-window clamp %v (since=%v, before=%v)", e.until, want, since, before)
+	}
+	if !e.until.Before(since.Add(-segmentLookbackSlack)) {
+		t.Fatalf("until = %v must be strictly below collect lower bound %v", e.until, since.Add(-segmentLookbackSlack))
 	}
 
 	// 零值 until：仍取登记时刻（不 clamp，也不报错）。

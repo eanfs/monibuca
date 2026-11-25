@@ -7,7 +7,21 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"m7s.live/v5/pkg/storage"
 )
+
+// TestStorageErrorSummaryDistinguishesInvalidObjectPath 钉住 E4：非法对象路径
+// 是调用方/数据问题，不能报成「存储暂时不可用」，否则排障方向被带偏。
+func TestStorageErrorSummaryDistinguishesInvalidObjectPath(t *testing.T) {
+	got := storageErrorSummary(storage.ErrInvalidObjectPath)
+	if got != storageInvalidObjectPathSummary {
+		t.Fatalf("summary = %q, want %q", got, storageInvalidObjectPathSummary)
+	}
+	if got == storageUnavailableSummary {
+		t.Fatal("invalid object path must not be reported as storage unavailable")
+	}
+}
 
 func TestStorageStatusHTTPUsesReadinessStatusCode(t *testing.T) {
 	tests := []struct {

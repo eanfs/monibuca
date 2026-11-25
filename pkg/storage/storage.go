@@ -113,8 +113,10 @@ type Downloader interface {
 	//
 	// 目标已存在时覆盖。源对象不存在必须返回 ErrFileNotFound；失败时不得留下
 	// 半成品文件，否则调用方会把残缺数据当成完整对象继续处理。
-	// 对象路径非法或越出存储根目录返回 ErrInvalidObjectPath（与 ErrFileNotFound
-	// 语义不同：前者是调用方给了坏路径，后者是对象确实不存在）。
+	//
+	// 只有本地实现承诺「对象路径非法/越界返回 ErrInvalidObjectPath」；对象存储
+	// 实现不承诺这一映射（错误可能来自服务端，语义由各后端解释）。调用方若需
+	// 区分「坏路径」与「不存在」，应优先依赖本地实现或自行校验。
 	DownloadTo(ctx context.Context, path, localPath string) error
 }
 

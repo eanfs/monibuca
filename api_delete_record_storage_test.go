@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -211,6 +213,106 @@ func TestDeleteRecordRollsBackDatabaseWhenPhysicalDeleteFails(t *testing.T) {
 	}
 	if remaining != 1 {
 		t.Fatalf("remaining records=%d, want rollback to preserve 1", remaining)
+	}
+}
+
+// TestDeleteRecordLocalAbsolutePathStaysWithinStorageRoot 钉住 D2：历史数据里
+// 的绝对路径只允许删除落在已配置存储目录内的文件；越界路径必须报错并回滚 DB，
+// 本机其它文件不受影响。
+func TestDeleteRecordLocalAbsolutePathStaysWithinStorageRoot(t *testing.T) {
+	const storageType = "delete-local"
+	root := t.TempDir()
+	outside := t.TempDir()
+	local, err := storage.NewLocalStorage(map[string]any{"path": root})
+	if err != nil {
+		t.Fatalf("new local storage: %v", err)
+	}
+	originalFactory, existed := storage.Factory[storageType]
+	storage.Factory[storageType] = func(any) (storage.Storage, error) { return local, nil }
+	t.Cleanup(func() {
+		if existed {
+			storage.Factory[storageType] = originalFactory
+		} else {
+			delete(storage.Factory, storageType)
+		}
+	})
+
+	insideAbs := filepath.Join(root, "records", "inside.mp4")
+	outsideAbs := filepath.Join(outside, "victim.mp4")
+	relative := "records/relative.mp4"
+	for _, file := range []string{insideAbs, outsideAbs, filepath.Join(root, filepath.FromSlash(relative))} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name     string
+		filePath string
+		wantErr  bool
+	}{
+		{"absolute inside storage root", insideAbs, false},
+		{"relative inside storage root", relative, false},
+		{"absolute outside storage root", outsideAbs, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newDeleteRecordTestDB(t)
+			registry := storage.NewRegistry(map[string]any{storageType: struct{}{}})
+			t.Cleanup(func() { _ = registry.Close() })
+			server := &Server{
+				Plugin:         Plugin{DB: db},
+				storageRuntime: &storageRuntime{registry: registry},
+			}
+			record := RecordStream{
+				StreamPath: "live/test", Type: "mp4", StorageType: storageType,
+				FilePath: tc.filePath, StorageLevel: 1,
+			}
+			if err := db.Create(&record).Error; err != nil {
+				t.Fatalf("create record: %v", err)
+			}
+
+			response, err := server.DeleteRecord(context.Background(), &pb.ReqRecordDelete{
+				StreamPath: "live/test", Type: "mp4", Ids: []uint32{uint32(record.ID)},
+			})
+
+			target := tc.filePath
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(root, filepath.FromSlash(target))
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("DeleteRecord must reject an absolute path outside the storage root")
+				}
+				if response != nil {
+					t.Fatalf("response=%+v, want nil on failure", response)
+				}
+				if _, statErr := os.Stat(target); statErr != nil {
+					t.Fatalf("out-of-root file must survive: %v", statErr)
+				}
+				var remaining int64
+				if db.Model(&RecordStream{}).Count(&remaining).Error != nil || remaining != 1 {
+					t.Fatalf("remaining records=%d, want rollback to preserve 1", remaining)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DeleteRecord: %v", err)
+			}
+			if response == nil || len(response.Data) != 1 {
+				t.Fatalf("response=%+v, want one deleted record", response)
+			}
+			if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+				t.Fatalf("in-root file must be deleted (err = %v)", statErr)
+			}
+			var remaining int64
+			if db.Model(&RecordStream{}).Count(&remaining).Error != nil || remaining != 0 {
+				t.Fatalf("remaining records=%d, want 0", remaining)
+			}
+		})
 	}
 }
 

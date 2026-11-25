@@ -2,6 +2,7 @@ package plugin_mp4
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -144,4 +145,40 @@ func probeMergeDuration(ctx context.Context, ffmpegPath, file string) (time.Dura
 		return 0, fmt.Errorf("ffprobe duration: 非正时长 %v", seconds)
 	}
 	return time.Duration(seconds * float64(time.Second)), nil
+}
+
+// mergeStreamInfo 是 ffprobe 输出里参与一致性比对的字段。sample_rate 在
+// ffprobe JSON 里是字符串，保持字符串比较避免不必要的数值解析。
+type mergeStreamInfo struct {
+	CodecType  string `json:"codec_type"`
+	CodecName  string `json:"codec_name"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	SampleRate string `json:"sample_rate"`
+	Channels   int    `json:"channels"`
+}
+
+// probeMergeStreams 用 ffprobe 读取文件内各流的关键参数（JSON 输出）。
+// 用于合并前确认各段编码参数一致。ffprobe 不可用或输出无法解析时返回错误，
+// 调用方降级为只比对 record_streams 的编码字段。
+func probeMergeStreams(ctx context.Context, ffmpegPath, file string) ([]mergeStreamInfo, error) {
+	cmd := exec.CommandContext(ctx, ffprobePath(ffmpegPath),
+		"-v", "error",
+		"-show_entries", "stream=codec_type,codec_name,width,height,sample_rate,channels",
+		"-of", "json", file,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("ffprobe streams: %w", err)
+	}
+	var parsed struct {
+		Streams []mergeStreamInfo `json:"streams"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return nil, fmt.Errorf("ffprobe streams: decode: %w", err)
+	}
+	return parsed.Streams, nil
 }

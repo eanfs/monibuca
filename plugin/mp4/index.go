@@ -283,10 +283,10 @@ func (p *MP4Plugin) Start() (err error) {
 	p.recoveryTask.Store(recoveryTask)
 	p.AddTask(recoveryTask)
 
-	// 多段合并队列：仅在合并开启时注册（合并关闭时没人会登记待合并条目，注册
-	// 空队列纯属浪费）。必须在 autoResumeTask 之前注册：看护 Tick 启动即跑，
-	// 首轮就应能看到队列。
-	if p.RecordConfig.AutoResume.Merge.Enable {
+	// 多段合并队列：仅在续录与合并同时开启时注册（两者缺一都没人会登记待
+	// 合并条目，注册空队列纯属浪费）。必须在 autoResumeTask 之前注册：看护
+	// Tick 启动即跑，首轮就应能看到队列。
+	if p.shouldRegisterMergeQueue() {
 		p.startSegmentMergeQueue()
 	}
 	// 录制断流自动恢复看护：仅开启时注册（空闲 Tick 也有开销）。
@@ -312,6 +312,12 @@ func (p *MP4Plugin) Start() (err error) {
 		p.PlayAddr = append(p.PlayAddr, fmt.Sprintf("https://{hostName}:%s/mp4/{streamPath}.mp4", port))
 	}
 	return
+}
+
+// shouldRegisterMergeQueue 报告是否需要注册多段合并队列：续录与合并必须同时
+// 开启，缺一都不会有人登记待合并条目（E5）。
+func (p *MP4Plugin) shouldRegisterMergeQueue() bool {
+	return p.RecordConfig.AutoResume.Enable && p.RecordConfig.AutoResume.Merge.Enable
 }
 
 func (p *MP4Plugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {

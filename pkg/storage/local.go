@@ -74,11 +74,12 @@ func parseLocalStorageConfig(config any) (*LocalStorageConfig, error) {
 		// 新配置：对象格式
 		cfg := &LocalStorageConfig{}
 
-		// 解析 path（必填）
+		// 解析 path（可选）：未配置或空串都按 "." 处理（见 NewLocalStorage），
+		// 与 registry 隐式注入 "." 的历史默认一致；类型错误仍然拒绝。
 		if path, ok := v["path"].(string); ok {
 			cfg.Path = path
-		} else {
-			return nil, fmt.Errorf("path is required")
+		} else if _, exists := v["path"]; exists && v["path"] != nil {
+			return nil, fmt.Errorf("path must be a string")
 		}
 
 		// 解析 backuppath（可选）
@@ -126,10 +127,12 @@ func NewLocalStorage(configAny any) (*LocalStorage, error) {
 		return nil, err
 	}
 
-	// 空 path 会让存储根退化成进程 cwd（filepath.Abs("") == cwd），删除与
-	// 迁移的范围随之扩大到整个工作目录。宁可启动失败，也不静默 fail-open。
+	// 空 path 会让存储根退化成进程 cwd（filepath.Abs("") == cwd）。历史部署
+	// 依赖这一默认值（registry 未配置 storage.local 时也隐式注入 "."），因此按
+	// "." 处理而不是启动失败；根自身/空目标仍由 objectRelPath/isStorageRootTarget
+	// 与 os.Root 拒绝，删除范围不会被放大到任意路径。
 	if strings.TrimSpace(config.Path) == "" {
-		return nil, fmt.Errorf("local storage path is required")
+		config.Path = "."
 	}
 
 	// 验证并创建主存储路径
@@ -398,11 +401,20 @@ func isStorageRootTarget(rel string) bool {
 // 实现 storage.Downloader，供录制多段合并等需要本地文件句柄的场景使用。
 // 源路径越界返回 ErrInvalidObjectPath，源文件不存在返回 ErrFileNotFound；
 // 失败时删除半成品目标文件。
+//
+// 主存储直接走本方法；主备两级部署里位于备用目录的段用
+// DownloadToFromStorageLevel 指定 storageLevel=2（DownloadTo 等价于 level 1）。
 func (s *LocalStorage) DownloadTo(ctx context.Context, path, localPath string) error {
-	basePath, err := s.selectStoragePath()
-	if err != nil {
-		return err
+	return s.DownloadToFromStorageLevel(ctx, path, localPath, 1)
+}
+
+// DownloadToFromStorageLevel 按存储级别（1=主存储，2=备用存储）选择源目录下载。
+// 路径校验与 DownloadTo 一致。
+func (s *LocalStorage) DownloadToFromStorageLevel(ctx context.Context, path, localPath string, storageLevel int) error {
+	if storageLevel == 0 {
+		storageLevel = 1
 	}
+	basePath := s.GetStoragePath(storageLevel)
 
 	relPath, err := objectRelPath(path)
 	if err != nil {
@@ -463,34 +475,23 @@ func isUnsafeStorageRoot(root string) bool {
 	return clean == filepath.Dir(clean) // "/" 或 Windows 盘符根
 }
 
+// Delete 删除主存储目录中的对象；等价于 DeleteFromStorageLevel(ctx, path, 1)。
+// 删除是不可逆操作：路径同样来自 DB/API，越界时必须拒绝而不是删到 basePath
+// 之外（多段合并会用它清理原段对象）。
 func (s *LocalStorage) Delete(ctx context.Context, path string) error {
-	basePath, err := s.selectStoragePath()
-	if err != nil {
-		return err
+	return s.DeleteFromStorageLevel(ctx, path, 1)
+}
+
+// DeleteObject 删除可能以绝对路径或相对路径记录的对象：
+//   - 绝对路径（历史数据）：RemoveWithin，仅当其落在主/备存储目录内；
+//   - 相对路径：按 storageLevel 区分主/备目录。
+//
+// API 删除与多段合并删段共用这一入口，避免两处各写一份分支逻辑（E1/E2）。
+func (s *LocalStorage) DeleteObject(ctx context.Context, path string, storageLevel int) error {
+	if filepath.IsAbs(path) {
+		return s.RemoveWithin(path)
 	}
-	if isUnsafeStorageRoot(basePath) {
-		return ErrInvalidObjectPath
-	}
-	// 删除是不可逆操作：路径同样来自 DB/API，越界时必须拒绝而不是删到
-	// basePath 之外（多段合并会用它清理原段对象）。
-	relPath, err := objectRelPath(path)
-	if err != nil {
-		return err
-	}
-	if isStorageRootTarget(relPath) {
-		return ErrInvalidObjectPath
-	}
-	// 与 DownloadTo 同理用 os.Root：删除时若有中间段是符号链接，内核侧
-	// 保证不会把删除操作重定向到 basePath 之外，也避免校验后的 TOCTOU。
-	root, err := os.OpenRoot(basePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return ErrFileNotFound
-		}
-		return fmt.Errorf("failed to open storage root: %w", err)
-	}
-	defer root.Close()
-	return root.Remove(relPath)
+	return s.DeleteFromStorageLevel(ctx, path, storageLevel)
 }
 
 // DeleteFromStorageLevel 按存储级别（1=主存储，2=备用存储）删除对象。

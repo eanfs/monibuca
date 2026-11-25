@@ -279,6 +279,18 @@ func TestMergeTaskSkipsWhenStreamRecordingAgain(t *testing.T) {
 	if got := storageResolves.Load(); got != 0 {
 		t.Fatalf("storage resolved %d times while recording is active, want 0", got)
 	}
+	// B2：条目在入队时已被 Tick 删除，跳过必须把同一窗口重新登记，否则这一场
+	// 合并静默永久丢失。
+	entries := p.pendingMerges.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("pending merge entries = %d, want 1 (active-recording skip must re-queue)", len(entries))
+	}
+	if entries[0].streamPath != env.pub.StreamPath || entries[0].expected != 2 {
+		t.Fatalf("re-queued entry = %+v, want streamPath=%q expected=2", entries[0], env.pub.StreamPath)
+	}
+	if entries[0].retried != 1 || entries[0].retryAfter.IsZero() {
+		t.Fatalf("re-queued entry retried=%d retryAfter=%v, want 1 with backoff", entries[0].retried, entries[0].retryAfter)
+	}
 }
 
 // TestMergeTaskRequeuesWhenDBNotCommitted 钉住 FIX-5：首段已替换但 DB 事务失败时，
@@ -416,6 +428,14 @@ func TestMergeTaskSkipsWhenSegmentSetChangedBeforeMerge(t *testing.T) {
 	if visible := visibleMergeRecords(t, db, "cam/obj"); len(visible) != 3 {
 		t.Fatalf("visible records = %d, want 3 (DB untouched)", len(visible))
 	}
+	// B2：段集合变化同样要重登记同一窗口，否则该场合并静默丢失。
+	entries := task.queue.plugin.pendingMerges.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("pending merge entries = %d, want 1 (segment-set change must re-queue)", len(entries))
+	}
+	if e := entries[0]; !e.since.Equal(since) || e.expected != 2 {
+		t.Fatalf("re-queued entry = %+v, want the same window since=%v expected=2", e, since)
+	}
 }
 
 // TestMergeQueueSkipsSegmentsExceedingExpected 钉住 FIX-3 的第一道防线：窗口内
@@ -424,7 +444,10 @@ func TestMergeTaskSkipsWhenSegmentSetChangedBeforeMerge(t *testing.T) {
 func TestMergeQueueSkipsSegmentsExceedingExpected(t *testing.T) {
 	threeSegs := func() []m7s.RecordStream {
 		segs := mergeableTestSegments()
-		return append(segs, m7s.RecordStream{FilePath: "cam/a-003.mp4", StorageType: "s3", Type: "mp4"})
+		return append(segs, m7s.RecordStream{
+			FilePath: "cam/a-003.mp4", StorageType: "s3", Type: "mp4",
+			AudioCodec: "aac", VideoCodec: "h264",
+		})
 	}
 	now := time.Now()
 

@@ -1136,19 +1136,10 @@ func (s *Server) DeleteRecord(ctx context.Context, req *pb.ReqRecordDelete) (res
 			return newSanitizedStorageError("record storage unavailable", err)
 		}
 		if local, ok := st.(*storage.LocalStorage); ok {
-			// 历史数据可能把绝对路径写进 file_path：仍只允许删除落在已配置
-			// 存储目录内的文件。否则 DB 一旦被污染，这里就是任意文件删除。
-			if filepath.IsAbs(filePath) {
-				if err := local.RemoveWithin(filePath); err != nil {
-					s.Error("refuse to delete absolute path outside storage dirs",
-						"filePath", filePath,
-						"error", storageErrorSummary(err))
-					return newSanitizedStorageError("record storage operation failed", err)
-				}
-				return nil
-			}
-			// 本地删除必须走 LocalStorage 的校验入口，主/备存储目录分开处理。
-			if err := local.DeleteFromStorageLevel(ctx, filePath, recordFile.StorageLevel); err != nil {
+			// 绝对路径（历史数据）与相对路径共用同一校验入口：绝对路径只允许
+			// 删除落在已配置存储目录内的文件，相对路径按 storage_level 选主/备
+			// 目录。否则 DB 一旦被污染，这里就是任意文件删除。
+			if err := local.DeleteObject(ctx, filePath, recordFile.StorageLevel); err != nil {
 				s.Error("delete record storage file failed",
 					"storageType", recordFile.StorageType,
 					"error", storageErrorSummary(err))

@@ -255,6 +255,7 @@ func insertMergeRecords(t *testing.T, db *gorm.DB, streamPath, storageType strin
 		segs[i] = m7s.RecordStream{
 			StreamPath: streamPath, FilePath: fp, StorageType: storageType, Type: mergeRecordType,
 			StorageLevel: 1, StartTime: start, EndTime: start.Add(4 * time.Second),
+			AudioCodec: "aac", VideoCodec: "h264",
 		}
 		if err := db.Create(&segs[i]).Error; err != nil {
 			t.Fatalf("insert %s: %v", fp, err)
@@ -349,9 +350,10 @@ func TestMergeAndReplaceLocalEndToEnd(t *testing.T) {
 	if visible[0].ID != segs[0].ID {
 		t.Fatalf("visible record ID = %d, want first segment %d", visible[0].ID, segs[0].ID)
 	}
-	// 时间戳差 = 64s，真实合并时长 ≈ 8s；Duration 必须来自 ffprobe。
-	if visible[0].Duration < 7 || visible[0].Duration > 9 {
-		t.Fatalf("duration = %ds, want ~8s from ffprobe (timestamp span is 64s)", visible[0].Duration)
+	// 时间戳差 = 64s，真实合并时长 ≈ 8s；Duration 必须来自 ffprobe，
+	// 且单位是毫秒（record_streams.duration 语义）。
+	if visible[0].Duration < 7000 || visible[0].Duration > 9000 {
+		t.Fatalf("duration = %dms, want ~8000ms from ffprobe (timestamp span is 64s)", visible[0].Duration)
 	}
 	if !visible[0].EndTime.Equal(segs[len(segs)-1].EndTime) {
 		t.Fatalf("end_time = %v, want %v", visible[0].EndTime, segs[len(segs)-1].EndTime)
@@ -570,9 +572,9 @@ func TestMergeMarkerConvergesWithoutRepasting(t *testing.T) {
 	if len(visible) != 1 || visible[0].ID != segs[0].ID {
 		t.Fatalf("visible records = %v, want only first segment", visible)
 	}
-	// duration 取标记里的 expected_duration，而不是时间戳退化值（64s）。
-	if visible[0].Duration != 8 {
-		t.Fatalf("duration = %d, want 8 from marker", visible[0].Duration)
+	// duration 取标记里的 expected_duration（8s → 8000ms），而不是时间戳退化值（64s）。
+	if visible[0].Duration != 8000 {
+		t.Fatalf("duration = %d, want 8000ms from marker", visible[0].Duration)
 	}
 	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; ok {
 		t.Fatal("marker must be removed after convergence")
@@ -824,22 +826,35 @@ func TestMergeLocalFFmpegFailureKeepsOriginals(t *testing.T) {
 	}
 }
 
-func TestDurationSecondsTruncates(t *testing.T) {
+func TestDurationMillisTruncates(t *testing.T) {
 	cases := []struct {
 		in   time.Duration
 		want uint32
 	}{
-		{-time.Second, 0},
+		{-time.Millisecond, 0},
 		{0, 0},
-		{500 * time.Millisecond, 0},
-		{7*time.Second + 999*time.Millisecond, 7},
-		{8 * time.Second, 8},
-		{time.Duration(^uint32(0))*time.Second + time.Second, ^uint32(0)},
+		{500 * time.Microsecond, 0},
+		{7*time.Second + 999*time.Millisecond, 7999},
+		{8 * time.Second, 8000},
+		{time.Duration(^uint32(0))*time.Millisecond + time.Millisecond, ^uint32(0)},
 	}
 	for _, tc := range cases {
-		if got := durationSeconds(tc.in); got != tc.want {
-			t.Errorf("durationSeconds(%v) = %d, want %d", tc.in, got, tc.want)
+		if got := durationMillis(tc.in); got != tc.want {
+			t.Errorf("durationMillis(%v) = %d, want %d", tc.in, got, tc.want)
 		}
+	}
+}
+
+// TestMergeDurationWritesMillis 显式钉住 A1：两段各 30 分钟，写入
+// record_streams.duration 必须是 3600000（毫秒），不是 3600（秒）。
+func TestMergeDurationWritesMillis(t *testing.T) {
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	segs := []m7s.RecordStream{
+		{StartTime: base, EndTime: base.Add(30 * time.Minute)},
+		{StartTime: base.Add(time.Hour), EndTime: base.Add(90 * time.Minute)},
+	}
+	if got := durationMillis(expectedMergedDuration(segs)); got != 3600000 {
+		t.Fatalf("durationMillis(2x30min) = %d, want 3600000 ms", got)
 	}
 }
 
@@ -906,8 +921,8 @@ func TestMergeMarkerConvergenceKeepsSegmentsAddedAfterMerge(t *testing.T) {
 	if first.ID != segs[0].ID {
 		t.Fatalf("visible first ID = %d, want %d", first.ID, segs[0].ID)
 	}
-	if first.Duration != 8 {
-		t.Fatalf("first duration = %d, want 8 from marker", first.Duration)
+	if first.Duration != 8000 {
+		t.Fatalf("first duration = %d, want 8000ms from marker", first.Duration)
 	}
 	if !first.EndTime.Equal(segs[1].EndTime) {
 		t.Fatalf("first end_time = %v, want marker last end_time %v", first.EndTime, segs[1].EndTime)
@@ -1164,8 +1179,8 @@ func TestMergeConvergenceRemovesSegmentSidecars(t *testing.T) {
 		t.Fatal("marker must be removed after convergence")
 	}
 	visible := visibleMergeRecords(t, db, "cam/local")
-	if len(visible) != 1 || visible[0].Duration != 8 {
-		t.Fatalf("visible records = %v, want one row with duration 8", visible)
+	if len(visible) != 1 || visible[0].Duration != 8000 {
+		t.Fatalf("visible records = %v, want one row with duration 8000ms", visible)
 	}
 }
 

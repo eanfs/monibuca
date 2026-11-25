@@ -244,19 +244,24 @@ func (p *MP4Plugin) registerResumeIntent(streamPath string, conf config.Record) 
 // 「旧会话合并把新会话的段拼进旧文件并删除其行与对象」。零值回落到登记时刻。
 func (p *MP4Plugin) registerResumeIntentWithCutoff(streamPath string, conf config.Record, cutoff time.Time) {
 	duration := conf.Duration
-	if !p.RecordConfig.AutoResume.Enable || duration <= 0 {
-		return
-	}
+	now := time.Now()
 	// 这里不清理同 streamPath 的待合并条目：每场录制有各自的 [since, until]
 	// 窗口，旧条目不会收集到本场的段；而「时长到期/显式 stop 后立刻开下一场」
 	// 时旧条目往往刚登记（最后一段还在定稿），删除会静默吞掉上一场的合并机会。
-	now := time.Now()
-	// 同流已有旧意图时先为它登记待合并再覆盖：旧意图代表的录制已经结束，
-	// 它的段同样要等最后一段定稿后才能合并，直接覆盖会静默丢掉上一场的合并机会。
+	//
+	// 旧意图必须无条件 take 并登记待合并（B3）：AutoResume 关闭或 duration<=0
+	// 只约束「是否创建新意图」，不能让上一场已结束的录制因此丢掉合并机会。
 	// until 用调用方在新录制启动前捕获的 cutoff，而不是 now（now 之后本场可能
 	// 已经写入并定稿了段）。
 	if old, ok := p.resumeStore.take(streamPath); ok {
+		// B4：同流仍有活跃录制、但本次 start 指定了不同的首段文件名时，旧会话的
+		// 段只会合并到 cutoff 之前（cutoff 之后写入的段属于旧会话但不进旧窗口），
+		// 记 Warn 便于现场核对为什么会出现多段残留。
+		p.warnSameStreamDifferentFile(p.hasActiveRecording(streamPath), streamPath, old.conf.FilePath, conf.FilePath)
 		p.trackPendingMergeUntil(old, cutoff)
+	}
+	if !p.RecordConfig.AutoResume.Enable || duration <= 0 {
+		return
 	}
 	it := &resumeIntent{
 		streamPath: streamPath,
@@ -272,6 +277,16 @@ func (p *MP4Plugin) registerResumeIntentWithCutoff(streamPath string, conf confi
 // forgetResumeIntent 取走并删除意图（用户主动 stop 或录制正常结束时调用）。
 // 返回被删除的意图（nil 表示本来就没有），供 StopRecord 区分「无录制但取消了
 // 待续录」与「完全不存在」，并据此登记多段合并。
+// warnSameStreamDifferentFile 在「同流仍有活跃录制、但本次 start 换了首段
+// 文件名」时记 Warn：旧会话只会合并到 cutoff 之前，现场需要据此解释残留段（B4）。
+func (p *MP4Plugin) warnSameStreamDifferentFile(active bool, streamPath, oldPath, newPath string) {
+	if !active || normalizeMergeFilePath(oldPath) == normalizeMergeFilePath(newPath) {
+		return
+	}
+	p.Warn("segment merge: same stream started again with a different file name; previous session merges only up to cutoff",
+		"streamPath", streamPath, "previousFilePath", oldPath, "filePath", newPath)
+}
+
 func (p *MP4Plugin) forgetResumeIntent(streamPath string) *resumeIntent {
 	it, ok := p.resumeStore.take(streamPath)
 	if !ok {
