@@ -53,6 +53,9 @@ type pendingMerge struct {
 	// 不收集也不入队。若没有退避，3 次预算会在约 3 个 Tick（~15s）内烧完，
 	// 持续十几秒以上的写侧故障（磁盘满/写锁）就会被永久放弃。
 	retryAfter time.Time
+	// renewals 是「录制仍活跃」时刷新 deadline 的累计次数（B1 续期上限）。
+	// 没有上限时连续录制数天会让条目永久驻留，只靠单流条数上限淘汰太晚。
+	renewals int
 	// deadline 超过则放弃等待（或按已有段合并），避免条目永久驻留。
 	deadline time.Time
 	// lastCount 是上一轮收集到的段数，仅在段数变化时记一条 Debug。
@@ -67,6 +70,11 @@ type pendingMerge struct {
 // （上一场还没处理完、下一场又结束）；达到上限说明 Tick 长期无法处理（DB 持续
 // 故障 / 合并队列长期被拒），保留最新的、丢弃最旧的，避免单路流无界堆积。
 const maxPendingMergesPerStream = 8
+
+// maxPendingMergeDeadlineRenewals 限制单条待合并条目因「同流仍在录制」被续期
+// deadline 的次数：默认 settle 10 分钟 × 12 ≈ 2 小时。连续录制数天时，条目
+// 不能无限续期（否则只能等单流条数上限把它挤掉），超限按放弃处理并记 Warn。
+const maxPendingMergeDeadlineRenewals = 12
 
 // pendingMergeStore 是按 streamPath 索引的待合并表（并发安全、零值可用）。
 // 同一 streamPath 允许并存多个条目：每场录制有各自的 [since, until] 窗口，
@@ -161,17 +169,45 @@ func (s *pendingMergeStore) noteCount(streamPath string, gen uint64, n int) (pre
 	return prev, true
 }
 
-// refreshDeadline 把条目的 deadline 推到新的时刻；代次不符（条目已被删除或被
-// 同流另一场替换）时返回 false。用于「录制仍活跃」时保留条目并延长等待（B1）。
-// 只改 deadline，不动 retried/retryAfter（延长等待不消耗重试预算）。
-func (s *pendingMergeStore) refreshDeadline(streamPath string, gen uint64, deadline time.Time) bool {
+// renewDeadline 把条目的 deadline 推到新的时刻并累加续期次数；代次不符（条目
+// 已被删除或被同流另一场替换）时返回 false。用于「录制仍活跃」时保留条目并延长
+// 等待（B1）。只改 deadline/renewals，不动 retried/retryAfter。
+func (s *pendingMergeStore) renewDeadline(streamPath string, gen uint64, deadline time.Time) (renewals int, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	i := s.findLocked(streamPath, gen)
 	if i < 0 {
+		return 0, false
+	}
+	e := s.m[streamPath][i]
+	e.deadline = deadline
+	e.renewals++
+	return e.renewals, true
+}
+
+// keepPendingMergeWhileRecording 处理「该流仍在录制」时的条目保留（B1）：
+// 未达续期上限则把 deadline 推到 now+SettleTimeout 并记 Debug；达到
+// maxPendingMergeDeadlineRenewals 后删除条目并 Warn（交给人工），返回 false。
+// 返回 true 表示条目仍在表里、调用方应跳过本轮的收集/入队。
+func (p *MP4Plugin) keepPendingMergeWhileRecording(e pendingMerge, now time.Time) (kept bool) {
+	if e.renewals >= maxPendingMergeDeadlineRenewals {
+		if p.pendingMerges.removeIf(e.streamPath, e.gen) {
+			p.Warn("segment merge: giving up pending merge after deadline renewal limit",
+				"streamPath", e.streamPath, "since", e.since, "until", e.until,
+				"renewals", e.renewals, "maxRenewals", maxPendingMergeDeadlineRenewals)
+		}
 		return false
 	}
-	s.m[streamPath][i].deadline = deadline
+	settle := p.RecordConfig.AutoResume.Merge.SettleTimeout
+	if settle <= 0 {
+		settle = time.Minute
+	}
+	deadline := now.Add(settle)
+	if renewals, ok := p.pendingMerges.renewDeadline(e.streamPath, e.gen, deadline); ok {
+		p.Debug("segment merge: stream still recording, keeping pending entry",
+			"streamPath", e.streamPath, "expected", e.expected,
+			"newDeadline", deadline, "renewals", renewals)
+	}
 	return true
 }
 
@@ -263,8 +299,9 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 // 后的退避时刻（见 pendingMerge），到期前条目保留但不处理，也不消耗重登记次数。
 //
 // 判定顺序（B1）：退避 → 活跃录制 → deadline → 收集 → 入队。该流仍在录制时
-// **无条件保留条目**并把 deadline 刷新到 now+SettleTimeout（记 Debug，不消耗
-// retried）；到期与活跃同时成立也保留——录制中途合并会与写侧抢同一批文件。
+// **保留条目**并把 deadline 刷新到 now+SettleTimeout（记 Debug，不消耗 retried）；
+// 续期次数达到 maxPendingMergeDeadlineRenewals 后放弃条目并记 Warn（连续录制数天
+// 时不能永久驻留）。到期与活跃同时成立也保留——录制中途合并会与写侧抢同一批文件。
 // 不再有「settle 到期时即使在录也入队」的抢跑分支。
 // 未到期、不活跃时：
 //   - 收集段（limit 与队列段数上限同语义，队列未注册时为 0）；
@@ -303,19 +340,11 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 		if !e.retryAfter.IsZero() && now.Before(e.retryAfter) {
 			continue
 		}
-		// B1：该流仍在录制时无条件保留条目，并把 deadline 推到 now+SettleTimeout
-		// （录制可能还要很久；deadline 不能用来抢跑合并）。记 Debug、不消耗 retried。
-		// 到期与活跃同时成立也是保留——在录时合并会与写入抢同一批文件。
+		// B1：该流仍在录制时保留条目，并把 deadline 推到 now+SettleTimeout
+		// （录制可能还要很久；deadline 不能用来抢跑合并）。续期有上限：连续录制
+		// 数天时条目不能永久驻留，超限放弃并告警，交给人工。
 		if p.hasActiveRecording(e.streamPath) {
-			settle := p.RecordConfig.AutoResume.Merge.SettleTimeout
-			if settle <= 0 {
-				settle = time.Minute
-			}
-			deadline := now.Add(settle)
-			if p.pendingMerges.refreshDeadline(e.streamPath, e.gen, deadline) {
-				p.Debug("segment merge: stream still recording, keeping pending entry",
-					"streamPath", e.streamPath, "expected", e.expected, "newDeadline", deadline)
-			}
+			p.keepPendingMergeWhileRecording(e, now)
 			continue
 		}
 		expired := !now.Before(e.deadline)

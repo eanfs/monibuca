@@ -309,6 +309,13 @@ func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 		s.RecordLevel = lvl
 		return s
 	}
+	withNoCodecs := func(s m7s.RecordStream) m7s.RecordStream {
+		s.AudioCodec = ""
+		s.VideoCodec = ""
+		return s
+	}
+	pureVideo := func(fp string) m7s.RecordStream { return withAudio(mk(fp), "") }
+	audioOnly := func(fp string) m7s.RecordStream { return withVideo(mk(fp), "") }
 	cases := []struct {
 		name string
 		segs []m7s.RecordStream
@@ -327,10 +334,17 @@ func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 		// 解析成同一个 rel，若去重放行就会删掉刚合并的产物）。
 		{"duplicate normalized path", []m7s.RecordStream{mk("./a.mp4"), mk("a.mp4")}, false},
 		{"duplicate slash path", []m7s.RecordStream{mk("cam//a.mp4"), mk("cam/a.mp4")}, false},
-		// A2/A3 守卫：high 级事件录像、编码字段缺失/不一致、跨目录都不得合并。
+		// A3 守卫：high 级事件录像、编码字段缺失/不一致、跨目录都不得合并。
 		{"high event excluded", []m7s.RecordStream{mk("a.mp4"), withLevel(mk("b.mp4"), config.EventLevelHigh)}, false},
-		{"empty audio codec", []m7s.RecordStream{withAudio(mk("a.mp4"), ""), withAudio(mk("b.mp4"), "")}, false},
-		{"empty video codec", []m7s.RecordStream{withVideo(mk("a.mp4"), ""), withVideo(mk("b.mp4"), "")}, false},
+		// 纯视频（AudioCodec 为空）是现场主流的摄像头形态，只要每段一致就必须允许。
+		{"pure video consistent", []m7s.RecordStream{pureVideo("a.mp4"), pureVideo("b.mp4")}, true},
+		{"pure video codec mismatch", []m7s.RecordStream{pureVideo("a.mp4"), withVideo(pureVideo("b.mp4"), "h265")}, false},
+		// 纯音频（VideoCodec 为空）同理允许。
+		{"audio only consistent", []m7s.RecordStream{audioOnly("a.mp4"), audioOnly("b.mp4")}, true},
+		// 一侧有值、另一侧为空 = 不一致（可能来自不同会话/设备）。
+		{"audio present in one segment only", []m7s.RecordStream{mk("a.mp4"), pureVideo("b.mp4")}, false},
+		// 两侧全空无法验证一致性，宁可跳过。
+		{"all codec fields empty", []m7s.RecordStream{withNoCodecs(mk("a.mp4")), withNoCodecs(mk("b.mp4"))}, false},
 		{"audio codec mismatch", []m7s.RecordStream{mk("a.mp4"), withAudio(mk("b.mp4"), "opus")}, false},
 		{"video codec mismatch", []m7s.RecordStream{mk("a.mp4"), withVideo(mk("b.mp4"), "h265")}, false},
 		{"different directories", []m7s.RecordStream{mk("cam/a.mp4"), mk("other/b.mp4")}, false},

@@ -133,6 +133,10 @@ func normalizeMergeBaseDir(dir string) string {
 // 段归属守卫（宁可不合，不可错合）：high 级事件录像绝不参与合并/删除；所有段必须
 // 在同一目录（续录每段写同一目录，跨目录说明窗口里混进了不属于本场的段）；
 // 编码字段必须一致（不同编码无法 concat copy，且说明段来自不同会话/设备）。
+//
+// 编码守卫允许某一侧为空（现场大量摄像头是纯视频，AudioCodec 为空），但要求：
+//   - 所有段两侧都为空 → 不可验证，跳过（记 Debug，见 Enqueue）；
+//   - 其余情况逐段与首段全等：某段有 audio codec、另一段为空即视为不一致。
 func shouldMerge(segs []m7s.RecordStream) bool {
 	if len(segs) < 2 {
 		return false
@@ -142,6 +146,11 @@ func shouldMerge(segs []m7s.RecordStream) bool {
 		return false
 	}
 	first := segs[0]
+	if first.AudioCodec == "" && first.VideoCodec == "" {
+		// 编码字段全空：记录来自未填充编码的路径（恢复/旧数据），无法确认
+		// 各段一致，不能冒险拼接并删除。
+		return false
+	}
 	dir := path.Dir(normalizeMergeFilePath(first.FilePath))
 	seen := make(map[string]struct{}, len(segs))
 	for _, seg := range segs {
@@ -152,10 +161,8 @@ func shouldMerge(segs []m7s.RecordStream) bool {
 		if seg.RecordLevel == config.EventLevelHigh {
 			return false
 		}
-		// 编码字段必须非空且全等：空字段意味着记录来自未填充编码的路径
-		// （恢复/旧数据），无法确认各段编码一致，不能冒险拼接并删除。
-		if seg.AudioCodec == "" || seg.VideoCodec == "" ||
-			seg.AudioCodec != first.AudioCodec || seg.VideoCodec != first.VideoCodec {
+		// 每个非空字段必须与首段全等；一侧有值另一侧为空同样是不一致。
+		if seg.AudioCodec != first.AudioCodec || seg.VideoCodec != first.VideoCodec {
 			return false
 		}
 		key := normalizeMergeFilePath(seg.FilePath)
@@ -164,6 +171,20 @@ func shouldMerge(segs []m7s.RecordStream) bool {
 		}
 		seen[key] = struct{}{}
 		if path.Dir(key) != dir {
+			return false
+		}
+	}
+	return true
+}
+
+// mergeCodecFieldsUnverifiable 报告是否所有段的 audio/video 编码字段都为空：
+// 这种记录无法验证一致性，shouldMerge 会跳过，调用方用它把跳过原因说清楚。
+func mergeCodecFieldsUnverifiable(segs []m7s.RecordStream) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	for _, seg := range segs {
+		if seg.AudioCodec != "" || seg.VideoCodec != "" {
 			return false
 		}
 	}
@@ -350,6 +371,9 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		return fmt.Errorf("segment merge: 至少需要 2 段，实得 %d 段", len(segs))
 	}
 	if !shouldMerge(segs) {
+		if mergeCodecFieldsUnverifiable(segs) {
+			return fmt.Errorf("segment merge: 所有段的 audio/video 编码字段均为空，无法验证一致性")
+		}
 		return fmt.Errorf("segment merge: 段集合不满足合并前提（类型/存储/路径/编码/目录/去重）")
 	}
 	// 目标目录守卫：本次录制意图若指定了输出目录，所有段必须落在该目录下。

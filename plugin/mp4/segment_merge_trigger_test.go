@@ -784,6 +784,51 @@ func TestTickPendingMergesWaitsForActiveRecording(t *testing.T) {
 	}
 }
 
+// TestPendingMergeDeadlineRenewalLimit 钉住 B1 的续期上限：活跃录制时 deadline
+// 续期最多 maxPendingMergeDeadlineRenewals 次，下一轮放弃条目并 Warn，避免连续
+// 录制数天时条目永久驻留（只等单流条数上限淘汰太晚）。
+//
+// 直接驱动 keepPendingMergeWhileRecording（不启动真实录制任务）：gotask v1.0.5
+// 在 RecordJob dispose 时存在已知 EventLoop 数据竞争，本用例不应为此污染 -race。
+func TestPendingMergeDeadlineRenewalLimit(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	p.RecordConfig.AutoResume.Merge.SettleTimeout = time.Minute
+	capture := &logCapture{}
+	p.Logger = slog.New(capture)
+
+	now := time.Now()
+	p.pendingMerges.put(pendingMerge{
+		streamPath: "live/a",
+		since:      now.Add(-time.Hour),
+		until:      now.Add(-time.Minute),
+		expected:   2,
+		deadline:   now.Add(time.Minute),
+		// 已经续期 11 次：下一次是第 12 次（允许），再下一次才超限放弃。
+		renewals: maxPendingMergeDeadlineRenewals - 1,
+	})
+	e := assertPendingMerge(t, p)
+	if !p.keepPendingMergeWhileRecording(e, now) {
+		t.Fatal("the last allowed renewal must keep the entry")
+	}
+	e = assertPendingMerge(t, p)
+	if e.renewals != maxPendingMergeDeadlineRenewals {
+		t.Fatalf("renewals = %d, want %d after the last allowed renewal", e.renewals, maxPendingMergeDeadlineRenewals)
+	}
+	if want := now.Add(time.Minute); !e.deadline.Equal(want) {
+		t.Fatalf("deadline = %v, want refreshed to %v", e.deadline, want)
+	}
+
+	if p.keepPendingMergeWhileRecording(e, now.Add(time.Second)) {
+		t.Fatal("the entry must be given up after the renewal limit")
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("pending entries = %d, want 0 after the renewal limit", n)
+	}
+	if _, ok := capture.find(slog.LevelWarn, "renewal limit"); !ok {
+		t.Fatal("no Warn when giving up a pending merge after the renewal limit")
+	}
+}
+
 // TestAutoResumeTickRunsPendingMergeRetry 钉住接线本身：看护 Tick 必须在续录决策之后
 // 跑一轮待合并重试。只测 tickPendingMerges 是摆设——删掉 Tick 里的调用仍然全绿。
 // 这里用「DB 未配置 + 条目已过 deadline」的可观测结果（条目被放弃删除）验证。

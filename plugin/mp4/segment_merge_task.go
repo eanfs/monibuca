@@ -173,7 +173,8 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 	}
 	if !shouldMergeInBaseDir(segs, req.baseDir) {
 		q.Debug("segment merge skipped: insufficient or inconsistent segments",
-			"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir)
+			"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir,
+			"codecFieldsUnverifiable", mergeCodecFieldsUnverifiable(segs))
 		return
 	}
 

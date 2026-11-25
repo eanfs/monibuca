@@ -20,6 +20,66 @@ import (
 // 本文件是三轴评审 A/B/D 修复的回归钉：段归属守卫（high 级、条数严格相等、
 // 编码参数、目录）、标记身份、任务侧重登记、旧意图无条件 take、磁盘空间分支。
 
+// TestMergePureVideoEndToEnd 钉住验收补丁：纯视频段（无 audio stream）经过
+// ffprobe 参数比对仍能完成合并——audio 两侧都缺失属于一致，不是跳过理由。
+func TestMergePureVideoEndToEnd(t *testing.T) {
+	task, db, _, segs, _, _ := newLocalSidecarMerge(t)
+	for i := range segs {
+		segs[i].AudioCodec = ""
+		if err := db.Model(&m7s.RecordStream{}).Where("id = ?", segs[i].ID).
+			Update("audio_codec", "").Error; err != nil {
+			t.Fatalf("clear audio codec: %v", err)
+		}
+	}
+	task.queue.probeStreams = func(context.Context, string, string) ([]mergeStreamInfo, error) {
+		return []mergeStreamInfo{{CodecType: "video", CodecName: "h264", Width: 1280, Height: 720}}, nil
+	}
+
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("pure-video merge must succeed, got %v", err)
+	}
+	visible := visibleMergeRecords(t, db, "cam/local")
+	if len(visible) != 1 || visible[0].Duration != 8000 {
+		t.Fatalf("visible records = %+v, want one row with duration 8000ms", visible)
+	}
+}
+
+// TestMergeQueueAcceptsPureVideo 钉住验收补丁：现场大量摄像头没有音轨，
+// AudioCodec 为空但各段 VideoCodec 一致时必须允许合并（否则功能等于失效）。
+func TestMergeQueueAcceptsPureVideo(t *testing.T) {
+	since := time.Now()
+	pureVideo := []m7s.RecordStream{
+		{FilePath: "cam/v-001.mp4", StorageType: "s3", Type: "mp4", VideoCodec: "h264"},
+		{FilePath: "cam/v-002.mp4", StorageType: "s3", Type: "mp4", VideoCodec: "h264"},
+	}
+	h := newMergeQueueHarness()
+	h.collectReturns(pureVideo)
+	h.queue.Enqueue(mergeRequest{streamPath: "cam/v", since: since, expected: 2})
+	if len(h.enqueued) != 1 {
+		t.Fatalf("enqueued = %d, want 1 for consistent pure-video segments", len(h.enqueued))
+	}
+}
+
+// TestMergeRejectsUnverifiableCodecFields 钉住验收补丁的第三条：所有段两侧编码
+// 都为空时不可验证，必须跳过并给出明确原因（不是笼统的「不满足合并前提」）。
+func TestMergeRejectsUnverifiableCodecFields(t *testing.T) {
+	backend := &fakeMergeBackend{}
+	task, _, runner := newObjectMergeTask(t, backend, nil, false)
+	base := time.Now()
+	segs := []m7s.RecordStream{
+		{FilePath: "cam/a.mp4", StorageType: "fake", Type: "mp4", StartTime: base, EndTime: base.Add(4 * time.Second)},
+		{FilePath: "cam/b.mp4", StorageType: "fake", Type: "mp4", StartTime: base.Add(time.Minute), EndTime: base.Add(time.Minute + 4*time.Second)},
+	}
+
+	err := task.mergeAndReplace(context.Background(), segs)
+	if err == nil || !strings.Contains(err.Error(), "编码字段均为空") {
+		t.Fatalf("mergeAndReplace err = %v, want the unverifiable-codec error", err)
+	}
+	if len(runner.inputs) != 0 {
+		t.Fatalf("ffmpeg must not run: %v", runner.inputs)
+	}
+}
+
 // TestMergeQueueRequiresExactExpected 钉住 A2：条数判据是严格相等，多一段（分片
 // 链/外来会话）与少一段（最后一段未定稿）都必须跳过，且不占用去重槽位。
 //
