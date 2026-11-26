@@ -1193,3 +1193,28 @@ func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
+
+// TestMergeLocalKeepSegmentsRetainsRemainingSidecars 钉住第二轮三轴 Minor：
+// keepsegments=true 时余段对象被保留，其恢复 sidecar 也必须保留（否则被保留的
+// 对象失去恢复索引）；首段已被合并产物替换，首段 sidecar 仍须清理。
+func TestMergeLocalKeepSegmentsRetainsRemainingSidecars(t *testing.T) {
+	task, _, _, segs, seg1, seg2 := newLocalSidecarMerge(t)
+	task.queue.plugin.RecordConfig.AutoResume.Merge.KeepSegments = true
+	for _, base := range []string{seg1, seg2} {
+		if err := os.WriteFile(base+".m7sidx", []byte("idx"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := task.mergeAndReplace(context.Background(), segs); err != nil {
+		t.Fatalf("mergeAndReplace: %v", err)
+	}
+	if _, err := os.Stat(seg1 + ".m7sidx"); !os.IsNotExist(err) {
+		t.Fatalf("first segment sidecar must be removed (err = %v)", err)
+	}
+	if _, err := os.Stat(seg2); err != nil {
+		t.Fatalf("keepsegments=true must keep the remaining segment object: %v", err)
+	}
+	if _, err := os.Stat(seg2 + ".m7sidx"); err != nil {
+		t.Fatalf("keepsegments=true must keep the remaining segment sidecar: %v", err)
+	}
+}

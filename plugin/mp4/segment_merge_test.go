@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -359,7 +360,8 @@ func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 // TestRecordStreamIndexesMigrateWithEmbeddedEventModel 钉住 2026-11-26 真机
 // 回归：EventRecordStream 嵌入了 RecordStream，若两处使用同一个**显式**索引名，
 // SQLite（索引名全库唯一）会在第二张表上迁移失败，MP4 插件启动不起来。索引必须
-// 用 GORM 自动命名（按表区分）。
+// 用 GORM 自动命名（按表区分）；列类型必须是 varchar（MySQL 不能直接索引
+// longtext，否则升级时 AutoMigrate 失败）。
 func TestRecordStreamIndexesMigrateWithEmbeddedEventModel(t *testing.T) {
 	db, err := gorm.Open(gormlite.Open(filepath.Join(t.TempDir(), "migrate.db")), &gorm.Config{})
 	if err != nil {
@@ -374,4 +376,19 @@ func TestRecordStreamIndexesMigrateWithEmbeddedEventModel(t *testing.T) {
 	if !db.Migrator().HasIndex(&m7s.EventRecordStream{}, "idx_event_record_streams_stream_path") {
 		t.Fatal("event_record_streams has no stream_path index")
 	}
+	cols, err := db.Migrator().ColumnTypes(&m7s.RecordStream{})
+	if err != nil {
+		t.Fatalf("column types: %v", err)
+	}
+	for _, col := range cols {
+		if col.Name() != "stream_path" {
+			continue
+		}
+		colType, _ := col.ColumnType()
+		if !strings.Contains(strings.ToLower(colType), "varchar") {
+			t.Fatalf("stream_path column type = %q, want varchar(255) (indexable on MySQL)", colType)
+		}
+		return
+	}
+	t.Fatal("stream_path column not found")
 }

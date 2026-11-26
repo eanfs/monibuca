@@ -119,3 +119,62 @@ func TestMergeTempDirCleanupMissingRootIsQuiet(t *testing.T) {
 		t.Fatalf("cleanup Go() = %v, want nil", err)
 	}
 }
+
+// TestRecoveryScanSkipsAndReclaimsMergeArtifacts 钉住安全评审：恢复扫描必须
+// 跳过合并临时产物（不得登记成录像），并且只回收「超过 24h 的普通 .merge-*.mp4」，
+// 不动新产物、非 mp4 产物与符号链接（符号链接一律不跟随、不删除）。
+func TestRecoveryScanSkipsAndReclaimsMergeArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+	recent := mk(".merge-recent.mp4")
+	stale := mk(".merge-stale.mp4")
+	notMP4 := mk(".merge-old.txt")
+	target := filepath.Join(t.TempDir(), "target.mp4")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	link := filepath.Join(dir, ".merge-link.mp4")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	old := time.Now().Add(-mergeTempDirMaxAge - time.Hour)
+	for _, p := range []string{stale, notMP4, link} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatalf("chtimes %s: %v", p, err)
+		}
+	}
+
+	task := &RecordRecoveryTask{}
+	task.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	stats, err := task.scanDirectory(dir)
+	if err != nil {
+		t.Fatalf("scanDirectory: %v", err)
+	}
+	if stats.Skipped != 4 {
+		t.Fatalf("Skipped = %d, want 4 (four .merge-* entries)", stats.Skipped)
+	}
+	if stats.Scanned != 0 || stats.Recovered != 0 {
+		t.Fatalf("merge artifacts must not be scanned/recovered: %+v", stats)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale merge artifact still exists (err = %v), want reclaimed", err)
+	}
+	if _, err := os.Stat(recent); err != nil {
+		t.Fatalf("recent merge artifact removed: %v", err)
+	}
+	if _, err := os.Stat(notMP4); err != nil {
+		t.Fatalf("non-mp4 .merge-* file removed: %v", err)
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Fatalf("symlink removed: %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("symlink target removed: %v", err)
+	}
+}

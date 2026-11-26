@@ -27,7 +27,10 @@
 8. **待合并条目是纯内存态**：`/api/restart` 会丢失，该场录像保持多段，直到同流下一次录制意图结束才可能重新登记。
 9. **ffmpeg 不在 PATH 时启动 Warn 一次并停用合并**（不影响录制）；**ffprobe 单独缺失不会停用合并**，只把参数比对退化为 DB 编码字段比对、时长校验退化为各段之和（见第 5 条）。
 10. **段尚未上传成功时不会立即合并**：同一流存在 `upload_tasks` 中 status≠成功 的记录时，待合并条目保留等待补传（`settletimeout` 内，续期上限 12 次），补传完成后再合并；下载阶段失败也会按重登记上限重试（3 次 × 1 分钟），避免网络抖动导致该场永不合并。
-11. **数据库为 `record_streams.stream_path` 新增单列索引**（GORM 自动命名，供合并/列表/下载按流查询使用）：启动时 AutoMigrate 自动创建。必须使用自动命名而非显式索引名——`EventRecordStream` 嵌入 `RecordStream`，显式名会在两张表上冲突并使 SQLite 迁移失败（2026-11-26 真机实证，已加回归钉）。大表（千万行级 MySQL）首次升级会在启动阶段执行建索引 DDL，建议安排在维护窗口并预留时间。
+11. **数据库为 `record_streams.stream_path` 新增单列索引，列类型固定为 `varchar(255)`**（GORM 自动命名，供合并/列表/下载按流查询使用）：启动时 AutoMigrate 自动创建。两点必须注意：
+    - 索引必须自动命名而非显式名——`EventRecordStream` 嵌入 `RecordStream`，显式名会在两张表上冲突并使 SQLite 迁移失败（2026-11-26 真机实证，已加回归钉）；
+    - 列类型必须显式 `varchar(255)`——MySQL 不能直接对 longtext 建索引，否则升级时 AutoMigrate 失败。
+    大表（千万行级 MySQL）首次升级会在启动阶段执行「改列类型 + 建索引」DDL（流路径实际长度远小于 255），建议安排在维护窗口并预留时间。
 
 ## 依赖 / 模板
 - xde-installer 模板改动在新分支 `feat/monibuca-segment-merge-config`，基于 `fix/monibuca-record-io-config`；**依赖后者先合入**，否则模板里的 `autoresume.merge` 块无处安放。

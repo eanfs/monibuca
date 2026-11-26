@@ -849,3 +849,39 @@ func TestMergeTaskRequeuesOnDownloadFailure(t *testing.T) {
 		t.Fatalf("re-queued entry = %+v, want the same window and retried=1", e)
 	}
 }
+
+// TestResumeRecordingExpiredTakesIntentByPointer 钉住第二轮三轴 I2 的第二个
+// 删除点：resumeRecording 在剩余时长 <=0 时按指针取走意图并登记待合并。快照里
+// 的旧意图若已被新 start 替换，不得取走/消费新意图。
+//
+// 把 takeIf 改回 forgetResumeIntent(it.streamPath) → 第一条断言变红。
+func TestResumeRecordingExpiredTakesIntentByPointer(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	p.Server = &m7s.Server{}
+
+	stale := newTestResumeIntent("live/a", time.Now().Add(-time.Hour), 1)
+	stale.deadline = time.Now().Add(-time.Second)
+	replacement := newTestResumeIntent("live/a", time.Now(), 1)
+	p.resumeStore.put(stale)
+	p.resumeStore.put(replacement)
+	p.resumeRecording(stale)
+	if !p.resumeStore.isCurrent(replacement) {
+		t.Fatal("resumeRecording with a stale intent removed the replacement intent")
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("stale intent registered %d pending merges, want 0", n)
+	}
+
+	// 当前意图到期：必须取走并登记待合并。
+	current := newTestResumeIntent("live/b", time.Now().Add(-time.Hour), 1)
+	current.deadline = time.Now().Add(-time.Second)
+	p.resumeStore.put(current)
+	p.resumeRecording(current)
+	if p.resumeStore.isCurrent(current) {
+		t.Fatal("expired current intent was not taken")
+	}
+	entries := p.pendingMerges.snapshot()
+	if len(entries) != 1 || entries[0].streamPath != "live/b" {
+		t.Fatalf("pending merges = %+v, want one entry for live/b", entries)
+	}
+}

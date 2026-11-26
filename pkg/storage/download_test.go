@@ -621,3 +621,24 @@ func TestLocalStorageLocateWithinPermissionErrorIsNotEscape(t *testing.T) {
 		t.Fatalf("LocateWithin(permission denied) err = %v, want wrapped non-classified error", locErr)
 	}
 }
+
+// TestLocalStorageDownloadToRejectsFilesystemRoot 钉住安全评审：存储根为文件系统
+// 根时 DownloadTo 必须拒绝（ErrInvalidObjectPath），与 DeleteFromStorageLevel /
+// LocateWithin 的根校验一致，且不得创建目标文件。
+func TestLocalStorageDownloadToRejectsFilesystemRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("filesystem root semantics differ on Windows")
+	}
+	st, err := NewLocalStorage(map[string]any{"path": "/"})
+	if err != nil {
+		t.Fatalf("NewLocalStorage: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "copy.mp4")
+	err = st.DownloadTo(context.Background(), "etc/hosts", dst)
+	if !errors.Is(err, ErrInvalidObjectPath) {
+		t.Fatalf("DownloadTo with filesystem root = %v, want ErrInvalidObjectPath", err)
+	}
+	if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
+		t.Fatalf("destination must not be created (err = %v)", statErr)
+	}
+}
