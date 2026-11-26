@@ -398,7 +398,8 @@ func isStorageRootTarget(rel string) bool {
 }
 
 // DownloadTo 把本地存储中的对象复制到调用方指定的本地路径。
-// 实现 storage.Downloader，供录制多段合并等需要本地文件句柄的场景使用。
+// 实现 storage.Downloader；当前生产路径未使用（本地多段合并直接读取存储根），
+// 作为接口实现保留并供测试覆盖。
 // 源路径越界返回 ErrInvalidObjectPath，源文件不存在返回 ErrFileNotFound；
 // 失败时删除半成品目标文件。
 //
@@ -419,6 +420,11 @@ func (s *LocalStorage) DownloadToFromStorageLevel(ctx context.Context, path, loc
 	relPath, err := objectRelPath(path)
 	if err != nil {
 		return err
+	}
+	// 与 DeleteFromStorageLevel/LocateWithin 保持同一根校验：存储根是文件系统根
+	// 时一律拒绝（调用方即使只传相对路径，也不应把根目录当成存储域）。
+	if isUnsafeStorageRoot(basePath) {
+		return ErrInvalidObjectPath
 	}
 
 	// os.Root 把打开操作在内核侧限制在 basePath 内：词法校验拦不住的平台
@@ -954,16 +960,10 @@ func (s *LocalStorage) deleteOldestFiles(path string) error {
 
 	// 删除文件：路径来自 DB，必须经与 Delete 相同的校验，否则清理循环会
 	// 变成任意文件删除（绝对路径）、或删到存储根之外（相对路径含 ".."）。
-	var fileDeleteErr error
-	if filepath.IsAbs(record.FilePath) {
-		s.logInfo("deleteOldestFiles - file_path is absolute, validating containment")
-		fileDeleteErr = s.RemoveWithin(record.FilePath)
-	} else {
-		fileDeleteErr = s.DeleteFromStorageLevel(context.Background(), record.FilePath, storageLevel)
-	}
-	if fileDeleteErr != nil && !os.IsNotExist(fileDeleteErr) {
+	// DeleteObject 统一了「绝对路径→RemoveWithin / 相对路径→按 level 删除」两路逻辑。
+	if err := s.DeleteObject(context.Background(), record.FilePath, storageLevel); err != nil && !os.IsNotExist(err) {
 		// 文件删除失败，记录错误日志
-		s.logWarn("deleteOldestFiles - remove file failed, will soft delete record anyway", "err", fileDeleteErr)
+		s.logWarn("deleteOldestFiles - remove file failed, will soft delete record anyway", "err", err)
 	}
 
 	// 删除数据库记录（软删除）

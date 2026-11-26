@@ -128,6 +128,7 @@ func sanitizeStorageStatusForHTTP(current StorageStatus) StorageStatus {
 		storageUnsupportedBuildSummary,
 		storageNotConfiguredSummary,
 		storageInvalidConfigSummary,
+		storageInvalidObjectPathSummary,
 		storageAuthenticationSummary,
 		storageUnavailableSummary:
 	default:
@@ -153,6 +154,8 @@ func storageErrorCategory(err error) string {
 		return "not_configured"
 	case errors.Is(err, storage.ErrInvalidStorageConfig):
 		return "invalid_config"
+	case errors.Is(err, storage.ErrInvalidObjectPath):
+		return "invalid_path"
 	case storage.IsPermanentConnectionError(err):
 		return "permanent_connection"
 	default:

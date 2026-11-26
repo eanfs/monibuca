@@ -148,6 +148,14 @@ func (t *RecordRecoveryTask) scanDirectory(dir string) (RecoveryStats, error) {
 			return nil
 		}
 
+		// 合并临时产物（createMergeTempFile 的 ".merge-*.mp4"）不是录像：
+		// 「ffmpeg 已完成、rename 前」崩溃会留下完整 mp4，恢复扫描不得为它登记
+		// 新录像（否则同一场会出现重复行）。
+		if strings.HasPrefix(info.Name(), ".merge-") {
+			stats.Skipped++
+			return nil
+		}
+
 		// 只处理MP4文件
 		if !strings.HasSuffix(strings.ToLower(path), ".mp4") {
 			return nil
