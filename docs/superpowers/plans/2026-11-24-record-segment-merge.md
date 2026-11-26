@@ -449,14 +449,17 @@ xde-installer 模板在 `autoresume` 下补：
 - **全局串行**：新增 `merge.maxconcurrent`（默认 1）。gotask 的 Work 不是串行
   队列（每个子任务各起 goroutine），必须用信号量限制全局并发；同一流另由
   inflight 去重串行。磁盘空间检查在执行名额内进行。
-- **expected 守卫 + 执行前复核**：窗口内段数超过本次意图期望（显式 fragment
-  分片链、上一场会话、同流另一路录制）时跳过并 Warn；执行前用同一窗口/limit
-  重新收集，有序段 ID 与入队时不一致即放弃（不删任何对象、不重登记）。
+- **expected 守卫 + 执行前复核**：窗口内段数必须与本次意图期望**严格相等**
+  （多于 = 显式 fragment 分片链、上一场会话、同流另一路录制；少于 = 最后一段
+  未定稿），否则跳过并 Warn；执行前用同一窗口/limit 重新收集，有序段 ID 与
+  入队时不一致即放弃、不删任何对象，并把同一窗口重新登记（B2）。
+  `fragment > 0` 的录制在登记阶段即显式跳过，不依赖段数判断。
   `created_at` 回看容差由 30s 收紧到 2s。
 - **DB 未提交可收敛**：首段已替换但 DB 事务失败时返回可识别信号，任务把同一
-  窗口重新登记到待合并表（deadline = now + settletimeout，最小 1m），由 Tick
-  重试收敛；重登记最多 3 次、每次间隔 1 分钟（retryAfter 未到的条目保留但不处理），
-  超限放弃并记 Error（带窗口与标记路径）交给人工，其它失败不重登记。
+  窗口重新登记到待合并表（deadline = now + settletimeout；settletimeout≤0 时
+  按 1m），由 Tick 重试收敛；重登记最多 3 次、每次间隔 1 分钟（retryAfter 未到
+  的条目保留但不处理），超限放弃并记 Error（带窗口与标记路径）交给人工；下载
+  阶段失败（暂时性存储故障）同样重登记，其余失败不重登记。
 - **存储加固放宽**：`isUnsafeStorageRoot` 只拒绝文件系统根，cwd 允许作为存储根
   （registry 未配置 `storage.local` 时的隐式默认）；根自身/空路径/`.`/`..` 仍由
   `objectRelPath`/`relativeWithin`/`isStorageRootTarget` 与 `os.Root` 拒绝。
@@ -488,8 +491,9 @@ code-review / review-pr / simplify 三轴评审后按控制方裁定补齐以下
   （`file_path` + `end_time`）的段，当前集合里标记之外的新段一律保留。
 - **A5 收集排序**：`start_time ASC, id ASC`，同起始时间按 ID 稳定排序，保证
   合并顺序与标记顺序确定。
-- **B1 活跃录制不抢跑**：看护 Tick 发现同流仍在录制时，把该条目 deadline 续到
-  `now + max(settletimeout, 1m)` 并保留（不收集、不入队）。
+- **B1 活跃录制不抢跑**：看护 Tick 发现同流仍在录制时，仅在 deadline 到期时
+  把该条目续到 `now + settletimeout`（settletimeout≤0 按 1m）并保留
+  （不收集、不入队），续期次数上限 12；未到期时不续期、不计数。
 - **B2 任务侧跳过必须重登记**：待合并条目在入队时已从表里删除，任务因「同流
   又在录制」或「段集合变化」跳过时必须把同一窗口重新登记，否则这一场合并
   静默永久丢失；重登记与「DB 未提交收敛」共用上限（3 次 × 1 分钟）。
