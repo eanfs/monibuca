@@ -140,6 +140,11 @@ func (t *RecordRecoveryTask) scanDirectory(dir string) (RecoveryStats, error) {
 
 		// 跳过目录
 		if info.IsDir() {
+			// 合并临时目录（m7s-merge-*）里是下载副本与拼接中间产物，不是录像；
+			// 崩溃残留不得被恢复扫描登记成录像（B7）。
+			if isMergeTempDirName(info.Name()) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 

@@ -116,8 +116,8 @@ func TestResumeRecordingDropsFixedFileNameAndUsesRemainingDuration(t *testing.T)
 		streamPath: env.pub.StreamPath,
 		conf:       config.Record{FilePath: ".", FileName: "fixed.mp4"},
 		deadline:   time.Now().Add(10 * time.Minute),
-		segments:   1,
 	}
+	it.segments.Store(1)
 	env.plugin.resumeStore.put(it)
 
 	env.plugin.resumeRecording(it)
@@ -128,8 +128,8 @@ func TestResumeRecordingDropsFixedFileNameAndUsesRemainingDuration(t *testing.T)
 	if d := env.rec.job.RecConf.Duration; d < 9*time.Minute || d > 10*time.Minute {
 		t.Fatalf("resumed duration = %v, want remaining ~10m", d)
 	}
-	if it.segments != 2 {
-		t.Fatalf("segments = %d, want 2", it.segments)
+	if got := it.segments.Load(); got != 2 {
+		t.Fatalf("segments = %d, want 2", got)
 	}
 }
 
@@ -142,13 +142,13 @@ func TestResumeRecordingStopsJobWhenIntentRemovedDuringStart(t *testing.T) {
 		streamPath: env.pub.StreamPath,
 		conf:       config.Record{FilePath: "."},
 		deadline:   time.Now().Add(10 * time.Minute),
-		segments:   1,
 	}
+	it.segments.Store(1)
 
 	env.plugin.resumeRecording(it)
 
-	if it.segments != 1 {
-		t.Fatalf("segments = %d, want 1 (abandoned segment must not count)", it.segments)
+	if got := it.segments.Load(); got != 1 {
+		t.Fatalf("segments = %d, want 1 (abandoned segment must not count)", got)
 	}
 	if !env.rec.job.GetTask().IsStopped() {
 		t.Fatal("job from removed intent must be stopped")

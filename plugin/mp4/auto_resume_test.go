@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"m7s.live/v5"
 	"m7s.live/v5/pkg/config"
 )
 
@@ -19,7 +20,9 @@ func newAutoResumeTestPlugin() *MP4Plugin {
 func TestDecideResume(t *testing.T) {
 	now := time.Now()
 	base := func() *resumeIntent {
-		return &resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1}
+		it := &resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour)}
+		it.segments.Store(1)
+		return it
 	}
 	cases := []struct {
 		name        string
@@ -41,7 +44,7 @@ func TestDecideResume(t *testing.T) {
 		},
 		{
 			name:     "段数达到上限 -> 放弃",
-			intent:   func() *resumeIntent { it := base(); it.segments = 2; return it },
+			intent:   func() *resumeIntent { it := base(); it.segments.Store(2); return it },
 			streamUp: true, maxSegments: 2, want: resumeActionGiveUp,
 		},
 		{
@@ -78,7 +81,7 @@ func TestDecideResume(t *testing.T) {
 // 意图表并发安全 + 基本增删语义。
 func TestAutoResumeStore(t *testing.T) {
 	var s autoResumeStore
-	it := &resumeIntent{streamPath: "live/a", segments: 1}
+	it := &resumeIntent{streamPath: "live/a"}
 	s.put(it)
 	if got := len(s.snapshot()); got != 1 {
 		t.Fatalf("snapshot len = %d, want 1", got)
@@ -104,13 +107,13 @@ func TestAutoResumeStore(t *testing.T) {
 // 旧意图，否则正在收尾的旧快照会把用户刚停掉的录制重新拉起。
 func TestAutoResumeStoreIsCurrent(t *testing.T) {
 	var s autoResumeStore
-	oldIt := &resumeIntent{streamPath: "live/a", deadline: time.Now().Add(time.Hour), segments: 1}
+	oldIt := &resumeIntent{streamPath: "live/a", deadline: time.Now().Add(time.Hour)}
 	s.put(oldIt)
 	if !s.isCurrent(oldIt) {
 		t.Fatal("isCurrent(just put) = false, want true")
 	}
 	// /mp4/api/start 用新意图替换旧意图。
-	newIt := &resumeIntent{streamPath: "live/a", deadline: time.Now().Add(2 * time.Hour), segments: 1}
+	newIt := &resumeIntent{streamPath: "live/a", deadline: time.Now().Add(2 * time.Hour)}
 	s.put(newIt)
 	if s.isCurrent(oldIt) {
 		t.Fatal("isCurrent(replaced) = true, want false")
@@ -138,7 +141,7 @@ func TestAutoResumeTickWith(t *testing.T) {
 
 	t.Run("录制活跃 -> 不续录、清零等待计时且不探测流状态", func(t *testing.T) {
 		p := newPlugin()
-		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1,
+		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour),
 			waitingSince: now.Add(-time.Minute)})
 		var resumed int
 		p.autoResumeTickWith(
@@ -162,7 +165,7 @@ func TestAutoResumeTickWith(t *testing.T) {
 
 	t.Run("录制结束且流恢复 -> 续录", func(t *testing.T) {
 		p := newPlugin()
-		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1,
+		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour),
 			waitingSince: now.Add(-time.Minute)})
 		var got []string
 		p.autoResumeTickWith(
@@ -178,7 +181,7 @@ func TestAutoResumeTickWith(t *testing.T) {
 
 	t.Run("流未恢复超过 MaxWait -> 清理意图", func(t *testing.T) {
 		p := newPlugin()
-		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1,
+		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour),
 			waitingSince: now.Add(-6 * time.Minute)})
 		p.autoResumeTickWith(
 			func(string) bool { return false },
@@ -193,7 +196,7 @@ func TestAutoResumeTickWith(t *testing.T) {
 
 	t.Run("duration 到期 -> 清理意图", func(t *testing.T) {
 		p := newPlugin()
-		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(-time.Second), segments: 1})
+		p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(-time.Second)})
 		p.autoResumeTickWith(
 			func(string) bool { return false },
 			func(string) bool { return true },
@@ -228,8 +231,8 @@ func TestRegisterResumeIntent(t *testing.T) {
 	if len(snap) != 1 || snap[0].streamPath != "live/a" {
 		t.Fatalf("intent not registered: %+v", snap)
 	}
-	if snap[0].segments != 1 {
-		t.Fatalf("segments = %d, want 1 (首段计入)", snap[0].segments)
+	if got := snap[0].segments.Load(); got != 1 {
+		t.Fatalf("segments = %d, want 1 (首段计入)", got)
 	}
 	if d := snap[0].deadline.Sub(before); d < time.Minute-2*time.Second || d > time.Minute+2*time.Second {
 		t.Fatalf("deadline offset = %v, want ~1m", d)
@@ -286,7 +289,7 @@ func TestAutoResumeTickSkipsIntentRemovedDuringTick(t *testing.T) {
 	p := newAutoResumeTestPlugin()
 	p.RecordConfig.AutoResume.Enable = true
 	now := time.Now()
-	p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour), segments: 1})
+	p.resumeStore.put(&resumeIntent{streamPath: "live/a", deadline: now.Add(time.Hour)})
 	p.autoResumeTickWith(
 		func(string) bool { return false }, // 录制已结束
 		func(string) bool { // 模拟 /mp4/api/stop 在 tick 决策期间删除意图
@@ -296,6 +299,136 @@ func TestAutoResumeTickSkipsIntentRemovedDuringTick(t *testing.T) {
 		func(*resumeIntent) { t.Fatal("intent removed during tick must not be resumed") },
 		now,
 	)
+}
+
+// TestResumeRecordingExpiredRegistersPendingMerge 钉住 FIX-8：resumeRecording 的
+// 「剩余时长 <= 0」分支同样要先登记待合并（最后一段还要收尾），再删除意图。
+func TestResumeRecordingExpiredRegistersPendingMerge(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	p.Server = &m7s.Server{}
+	it := newTestResumeIntent("live/a", time.Now().Add(-time.Minute), 2)
+	it.deadline = time.Now().Add(-time.Second)
+	p.resumeStore.put(it)
+
+	p.resumeRecording(it)
+
+	if n := len(p.resumeStore.snapshot()); n != 0 {
+		t.Fatalf("intent left after expired resume: %d", n)
+	}
+	e := assertPendingMerge(t, p)
+	if !e.since.Equal(it.since) || e.expected != 2 {
+		t.Fatalf("pending entry = %+v, want since=%v expected=2", e, it.since)
+	}
+}
+
+// TestRegisterResumeIntentTracksReplacedIntent 钉住 FIX-8：同流新 start 覆盖旧
+// 意图前，旧意图必须先登记待合并，否则上一场录制永远不会被合并。
+func TestRegisterResumeIntentTracksReplacedIntent(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	old := newTestResumeIntent("live/a", time.Now().Add(-time.Hour), 3)
+	p.resumeStore.put(old)
+
+	p.registerResumeIntent("live/a", config.Record{FilePath: ".", Duration: time.Minute})
+
+	entries := p.pendingMerges.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("pending entries = %+v, want 1 for the replaced intent", entries)
+	}
+	if !entries[0].since.Equal(old.since) || entries[0].expected != 3 {
+		t.Fatalf("pending entry = %+v, want the replaced intent (since=%v expected=3)", entries[0], old.since)
+	}
+	snap := p.resumeStore.snapshot()
+	if len(snap) != 1 || snap[0].since.Equal(old.since) {
+		t.Fatalf("resume store = %+v, want only the new intent", snap)
+	}
+}
+
+// TestRegisterResumeIntentCutoffExcludesNewSegments 钉住验收补丁：覆盖旧意图时
+// 待合并窗口的上界必须是「新录制启动前」捕获的 cutoff，而不是登记时刻；否则
+// 新会话已定稿的段会落进旧窗口，被拼进旧文件并删除其行与对象。
+//
+// 把 cutoff 换回 time.Now()（或不传）→ until 晚于新段 created_at，第一段断言
+// 收集到 1 条而变红。
+func TestRegisterResumeIntentCutoffExcludesNewSegments(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	p := newPendingMergeTestPlugin()
+	p.DB = db
+	old := newTestResumeIntent("live/a", time.Now().Add(-time.Hour), 3)
+	p.resumeStore.put(old)
+
+	cutoff := time.Now()
+	p.registerResumeIntentWithCutoff("live/a", config.Record{FilePath: ".", Duration: time.Minute}, cutoff)
+
+	e := assertPendingMerge(t, p)
+	// cutoff 回退 1 秒保护边距：created_at 可能只到秒级，同秒写入的新段必须排除。
+	if want := cutoff.Add(-time.Second); !e.until.Equal(want) {
+		t.Fatalf("pending until = %v, want the cutoff minus 1s (%v)", e.until, want)
+	}
+
+	// 新录制在 cutoff 之后开片并定稿一段；另造一段与 cutoff 同秒（边界）的段，
+	// 两者都必须被旧窗口排除。
+	sameSecond := m7s.RecordStream{
+		StreamPath: "live/a", FilePath: "live/a-boundary.mp4", StorageType: "fake", Type: mergeRecordType,
+		StartTime: cutoff, EndTime: cutoff.Add(30 * time.Second), CreatedAt: cutoff,
+	}
+	newSeg := m7s.RecordStream{
+		StreamPath: "live/a", FilePath: "live/a-new.mp4", StorageType: "fake", Type: mergeRecordType,
+		StartTime: cutoff.Add(time.Second), EndTime: cutoff.Add(30 * time.Second),
+		CreatedAt: cutoff.Add(time.Second),
+	}
+	for _, seg := range []*m7s.RecordStream{&sameSecond, &newSeg} {
+		if err := db.Create(seg).Error; err != nil {
+			t.Fatalf("insert new-session segment: %v", err)
+		}
+	}
+
+	segs, err := collectMergeSegments(db, "live/a", e.since, e.until, 0)
+	if err != nil {
+		t.Fatalf("collect with cutoff: %v", err)
+	}
+	if len(segs) != 0 {
+		t.Fatalf("window [%v, %v] collected %d segments, want 0 (same-second and later new-session segments must be excluded)", e.since, e.until, len(segs))
+	}
+	// 对照：无上界时能看到两段，证明上面的 0 来自 cutoff 过滤而非数据没写进去。
+	all, err := collectMergeSegments(db, "live/a", e.since, time.Time{}, 0)
+	if err != nil {
+		t.Fatalf("collect without until: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("segments without upper bound = %+v, want the two new-session segments", all)
+	}
+}
+
+// TestTrackPendingMergeUntilClampsToSince 钉住验收补丁：显式 until 早于本场起点时
+// clamp 成真正空的窗口（until = since - 回看容差 - 1ns；收集条件是
+// created_at >= since-容差 且 <= until），不得前移到 now——那会把新会话的段重新
+// 收进来。零值 until（意图结束点）仍按既有语义取登记时刻。
+//
+// 把 clamp 改回 `until = now` → 第一条断言变红；改回 `until = since` → 空窗口
+// 断言变红（[since-2s, since) 的段仍会被收进本场）。
+func TestTrackPendingMergeUntilClampsToSince(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	since := time.Now().Add(-time.Hour)
+	it := newTestResumeIntent("live/a", since, 2)
+
+	before := time.Now()
+	p.trackPendingMergeUntil(it, since.Add(-time.Minute))
+	e := assertPendingMerge(t, p)
+	want := since.Add(-segmentLookbackSlack - time.Nanosecond)
+	if !e.until.Equal(want) {
+		t.Fatalf("until = %v, want empty-window clamp %v (since=%v, before=%v)", e.until, want, since, before)
+	}
+	if !e.until.Before(since.Add(-segmentLookbackSlack)) {
+		t.Fatalf("until = %v must be strictly below collect lower bound %v", e.until, since.Add(-segmentLookbackSlack))
+	}
+
+	// 零值 until：仍取登记时刻（不 clamp，也不报错）。
+	p.pendingMerges = pendingMergeStore{}
+	p.trackPendingMergeUntil(it, time.Time{})
+	e2 := assertPendingMerge(t, p)
+	if !e2.until.After(since) || e2.until.Before(before) {
+		t.Fatalf("zero until = %v, want the registration time (>= %v)", e2.until, before)
+	}
 }
 
 // TestAutoResumeConfigBinding 钉住 yaml 键 mp4.record.autoresume.{enable,maxwait}

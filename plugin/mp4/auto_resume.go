@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	task "github.com/eanfs/gotask"
@@ -34,11 +35,18 @@ import (
 type resumeIntent struct {
 	streamPath string
 	conf       config.Record // 原始录制参数（续录时按剩余时长覆盖 Duration）
+	// since 是本次录制意图的起点（登记时刻），作为多段合并的段收集窗口下界。
+	since time.Time
 	// deadline 是绝对截止时间（首次启动时刻 + duration）。续录任务的
 	// Duration 取 deadline 剩余量，从而保证多段累计不超过原请求的总时长。
 	deadline time.Time
-	// segments 是已产生的段数（首段计入）。用于 MaxSegments 上限。
-	segments int
+	// segments 是已产生的段数（首段计入）。用于 MaxSegments 上限与待合并的期望段数。
+	//
+	// 用原子量而不是普通 int：看护 Tick 在 resumeRecording 里自增，而 HTTP goroutine
+	// （StopRecord / OnRecordTaskStopped）在 trackPendingMerge 里读。stop 恰好落在
+	// isCurrent 与自增之间时读到 n-1，会让待合并提前按 n-1 段入队、漏掉最后一段。
+	// resumeIntent 只经指针使用（store/take/snapshot 均返回指针），不涉及拷贝。
+	segments atomic.Int32
 	// waitingSince 是「录制已结束、正在等流恢复」的起点；录制活跃时为零值。
 	// 由看护 Tick 维护，用于 MaxWait 超时判定。
 	waitingSince time.Time
@@ -47,7 +55,8 @@ type resumeIntent struct {
 // autoResumeStore 是按 streamPath 索引的意图表（并发安全）。
 // 记录由 HTTP API（Start/StopRecord）与看护 Tick 并发访问。锁只保护 map 成员
 // （增删/查找）；resumeIntent 的字段由看护 Tick 单 goroutine 写入，HTTP API
-// 只整体替换或删除条目，不原地修改已登记意图的字段。
+// 只整体替换或删除条目，不原地修改已登记意图的字段。唯一例外是 segments：
+// 它由 Tick 自增、HTTP goroutine 读取，因此是 atomic.Int32（见 resumeIntent）。
 type autoResumeStore struct {
 	mu sync.Mutex
 	m  map[string]*resumeIntent
@@ -70,6 +79,21 @@ func (s *autoResumeStore) remove(streamPath string) bool {
 	}
 	delete(s.m, streamPath)
 	return true
+}
+
+// take 取走并删除意图（ok=false 表示不存在）。
+//
+// 用于「意图结束 → 登记待合并」：需要意图里的 since/segments 快照，同时必须
+// 保证同一次意图结束只登记一次（StopRecord 与 OnRecordTaskStopped 可能先后到达）。
+func (s *autoResumeStore) take(streamPath string) (*resumeIntent, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	it, ok := s.m[streamPath]
+	if !ok {
+		return nil, false
+	}
+	delete(s.m, streamPath)
+	return it, true
 }
 
 func (s *autoResumeStore) snapshot() []*resumeIntent {
@@ -129,7 +153,7 @@ func decideResume(it *resumeIntent, active, streamUp bool, now time.Time, maxWai
 		return resumeActionWait, ""
 	}
 	// 3) 段数上限（首段已计入）。
-	if maxSegments > 0 && it.segments >= maxSegments {
+	if maxSegments > 0 && int(it.segments.Load()) >= maxSegments {
 		return resumeActionGiveUp, "max segments reached"
 	}
 	// 4) 流未恢复：等；超过 MaxWait 则放弃，避免意图永久驻留。
@@ -188,39 +212,95 @@ func (t *autoResumeTask) Tick(any) {
 		t.plugin.resumeRecording,
 		time.Now(),
 	)
+	// 待合并重试：意图结束的那一刻最后一段通常还没定稿（end_time 要等 trailer
+	// 重写 + 上传 + 延迟写库），由本 Tick 周期重试直到段数达标或超时。
+	// AsyncTickTask 的 Tick 已在自己的 goroutine 上，可以同步查库，不要再起 goroutine。
+	collect := collectMergeSegments
+	if t.plugin.DB == nil {
+		// gorm 对 nil DB 会 panic；没有数据库也无从判断段数，保留条目靠超时兜底。
+		collect = nil
+	}
+	// 队列是每插件实例一个（重启会造新插件、旧队列已 dispose）。字段是
+	// atomic.Pointer：Start 写、本 Tick 读，不依赖注册顺序建立 happens-before。
+	// 队列注册被拒时为 nil，tick 会保留条目到 deadline 再告警。
+	var enqueue func(mergeRequest)
+	if q := t.plugin.mergeQueue.Load(); q != nil {
+		enqueue = q.Enqueue
+	}
+	t.plugin.tickPendingMerges(time.Now(), collect, enqueue)
 }
 
-// registerResumeIntent 在 API 启动录制成功后登记意图。
+// registerResumeIntent 在 API 启动录制成功后登记意图（窗口上界取登记时刻）。
 // 录制参数里的 Duration<=0（无限录制）或未开启 autoResume 时不登记。
 func (p *MP4Plugin) registerResumeIntent(streamPath string, conf config.Record) {
+	p.registerResumeIntentWithCutoff(streamPath, conf, time.Time{})
+}
+
+// registerResumeIntentWithCutoff 与 registerResumeIntent 相同，但为「被本场覆盖的
+// 旧意图」指定待合并窗口上界 cutoff。
+//
+// cutoff 由调用方在**开始本次录制之前**捕获（api.go 在 RecordWithDispose 之前），
+// 因此它早于本场首段的 created_at：旧条目的窗口不会包含新录制已定稿的段，避免
+// 「旧会话合并把新会话的段拼进旧文件并删除其行与对象」。零值回落到登记时刻。
+func (p *MP4Plugin) registerResumeIntentWithCutoff(streamPath string, conf config.Record, cutoff time.Time) {
 	duration := conf.Duration
+	now := time.Now()
+	// 这里不清理同 streamPath 的待合并条目：每场录制有各自的 [since, until]
+	// 窗口，旧条目不会收集到本场的段；而「时长到期/显式 stop 后立刻开下一场」
+	// 时旧条目往往刚登记（最后一段还在定稿），删除会静默吞掉上一场的合并机会。
+	//
+	// 旧意图必须无条件 take 并登记待合并（B3）：AutoResume 关闭或 duration<=0
+	// 只约束「是否创建新意图」，不能让上一场已结束的录制因此丢掉合并机会。
+	// until 用调用方在新录制启动前捕获的 cutoff，而不是 now（now 之后本场可能
+	// 已经写入并定稿了段）。
+	if old, ok := p.resumeStore.take(streamPath); ok {
+		// B4：同流仍有活跃录制、但本次 start 指定了不同的首段文件名时，旧会话的
+		// 段只会合并到 cutoff 之前（cutoff 之后写入的段属于旧会话但不进旧窗口），
+		// 记 Warn 便于现场核对为什么会出现多段残留。
+		p.warnSameStreamDifferentFile(p.hasActiveRecording(streamPath), streamPath, old.conf.FilePath, conf.FilePath)
+		p.trackPendingMergeUntil(old, cutoff)
+	}
 	if !p.RecordConfig.AutoResume.Enable || duration <= 0 {
 		return
 	}
-	p.resumeStore.put(&resumeIntent{
+	it := &resumeIntent{
 		streamPath: streamPath,
 		conf:       conf,
-		deadline:   time.Now().Add(duration),
-		segments:   1,
-	})
+		since:      now,
+		deadline:   now.Add(duration),
+	}
+	it.segments.Store(1)
+	p.resumeStore.put(it)
 	p.Info("auto resume intent registered", "streamPath", streamPath, "duration", duration)
 }
 
-// forgetResumeIntent 删除意图（用户主动 stop 或录制正常结束时调用）。
-// 返回是否确实删除了意图，供 StopRecord 区分「无录制但取消了待续录」与「完全
-// 不存在」两种情况。
-func (p *MP4Plugin) forgetResumeIntent(streamPath string) bool {
-	removed := p.resumeStore.remove(streamPath)
-	if removed {
-		p.Debug("auto resume intent removed", "streamPath", streamPath)
+// forgetResumeIntent 取走并删除意图（用户主动 stop 或录制正常结束时调用）。
+// 返回被删除的意图（nil 表示本来就没有），供 StopRecord 区分「无录制但取消了
+// 待续录」与「完全不存在」，并据此登记多段合并。
+// warnSameStreamDifferentFile 在「同流仍有活跃录制、但本次 start 换了首段
+// 文件名」时记 Warn：旧会话只会合并到 cutoff 之前，现场需要据此解释残留段（B4）。
+func (p *MP4Plugin) warnSameStreamDifferentFile(active bool, streamPath, oldPath, newPath string) {
+	if !active || normalizeMergeFilePath(oldPath) == normalizeMergeFilePath(newPath) {
+		return
 	}
-	return removed
+	p.Warn("segment merge: same stream started again with a different file name; previous session merges only up to cutoff",
+		"streamPath", streamPath, "previousFilePath", oldPath, "filePath", newPath)
+}
+
+func (p *MP4Plugin) forgetResumeIntent(streamPath string) *resumeIntent {
+	it, ok := p.resumeStore.take(streamPath)
+	if !ok {
+		return nil
+	}
+	p.Debug("auto resume intent removed", "streamPath", streamPath)
+	return it
 }
 
 // OnRecordTaskStopped 实现 m7s.IRecordTaskStopHook：通用任务接口 /api/task/stop
 // 直接 Stop RecordJob，不会经过 /mp4/api/stop；这里补清意图，保证显式 stop 优先。
+// 被清掉的意图同样登记待合并：最后一段要等 trailer/上传/延迟写库才定稿。
 func (p *MP4Plugin) OnRecordTaskStopped(streamPath string) {
-	p.forgetResumeIntent(streamPath)
+	p.trackPendingMerge(p.forgetResumeIntent(streamPath))
 }
 
 var _ m7s.IRecordTaskStopHook = (*MP4Plugin)(nil)
@@ -263,11 +343,13 @@ func (p *MP4Plugin) autoResumeTickWith(
 			if p.resumeStore.remove(it.streamPath) {
 				if reason == resumeReasonDeadlineReached {
 					p.Debug("auto resume finished",
-						"streamPath", it.streamPath, "reason", reason, "segments", it.segments)
+						"streamPath", it.streamPath, "reason", reason, "segments", it.segments.Load())
 				} else {
 					p.Warn("auto resume stopped",
-						"streamPath", it.streamPath, "reason", reason, "segments", it.segments)
+						"streamPath", it.streamPath, "reason", reason, "segments", it.segments.Load())
 				}
+				// 意图结束不代表段已定稿：最后一段还要收尾，登记待合并由 Tick 重试。
+				p.trackPendingMerge(it)
 			}
 		}
 	}
@@ -317,7 +399,8 @@ func (p *MP4Plugin) resumeRecording(it *resumeIntent) {
 	}
 	remaining := time.Until(it.deadline)
 	if remaining <= 0 {
-		p.forgetResumeIntent(it.streamPath)
+		// 与其它意图结束点一致：先登记待合并（最后一段还要收尾），再删意图。
+		p.trackPendingMerge(p.forgetResumeIntent(it.streamPath))
 		return
 	}
 	pub := p.livePublisher(it.streamPath)
@@ -372,8 +455,8 @@ func (p *MP4Plugin) resumeRecording(it *resumeIntent) {
 			"streamPath", it.streamPath, "reason", job.GetTask().StopReason())
 		return
 	}
-	it.segments++
+	segments := it.segments.Add(1)
 	it.waitingSince = time.Time{}
 	p.Info("auto recording resumed",
-		"streamPath", it.streamPath, "segments", it.segments, "remaining", remaining)
+		"streamPath", it.streamPath, "segments", segments, "remaining", remaining)
 }
