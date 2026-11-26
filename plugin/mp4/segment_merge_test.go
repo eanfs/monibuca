@@ -22,7 +22,7 @@ func newSegmentMergeTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err = db.AutoMigrate(&m7s.RecordStream{}); err != nil {
+	if err = db.AutoMigrate(&m7s.RecordStream{}, &m7s.UploadTask{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
@@ -353,5 +353,25 @@ func TestShouldMergeRequiresTwoConsistentSegments(t *testing.T) {
 		if got := shouldMerge(tc.segs); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestRecordStreamIndexesMigrateWithEmbeddedEventModel 钉住 2026-11-26 真机
+// 回归：EventRecordStream 嵌入了 RecordStream，若两处使用同一个**显式**索引名，
+// SQLite（索引名全库唯一）会在第二张表上迁移失败，MP4 插件启动不起来。索引必须
+// 用 GORM 自动命名（按表区分）。
+func TestRecordStreamIndexesMigrateWithEmbeddedEventModel(t *testing.T) {
+	db, err := gorm.Open(gormlite.Open(filepath.Join(t.TempDir(), "migrate.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := db.AutoMigrate(&m7s.RecordStream{}, &m7s.EventRecordStream{}); err != nil {
+		t.Fatalf("AutoMigrate with embedded event model: %v", err)
+	}
+	if !db.Migrator().HasIndex(&m7s.RecordStream{}, "idx_record_streams_stream_path") {
+		t.Fatal("record_streams has no stream_path index")
+	}
+	if !db.Migrator().HasIndex(&m7s.EventRecordStream{}, "idx_event_record_streams_stream_path") {
+		t.Fatal("event_record_streams has no stream_path index")
 	}
 }

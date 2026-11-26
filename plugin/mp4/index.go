@@ -90,7 +90,7 @@ type MP4Plugin struct {
 				MaxConcurrent int           `default:"1" desc:"同时执行的合并任务上限，默认 1（全局串行，避免多路同时下载/拼接挤占录制 IO）；0 或负数按 1 处理"`
 				TempDir       string        `desc:"合并临时目录，空则用系统临时目录"`
 				Timeout       time.Duration `default:"30m" desc:"单次合并超时"`
-				SettleTimeout time.Duration `default:"10m" desc:"等待最后一段定稿的最长时间：录制意图结束后按该窗口重试收集段，超时则按已有段合并（≥2 段）或放弃"`
+				SettleTimeout time.Duration `default:"10m" desc:"等待最后一段定稿的最长时间：录制意图结束后按该窗口重试收集段；到期仍与期望段数不符则放弃（保留多段并告警），不会按已有段强行合并"`
 				KeepSegments  bool          `default:"false" desc:"合并成功后是否保留原段对象（排障用）"`
 			} `desc:"多段合并配置"`
 		} `desc:"录制断流自动恢复配置"`

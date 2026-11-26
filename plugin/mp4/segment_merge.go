@@ -130,7 +130,7 @@ func normalizeMergeBaseDir(dir string) string {
 
 // shouldMerge 判定一组段是否需要合并：>=2 段、全部是 progressive mp4、
 // storage_type 非空且一致、file_path 非空且（规范化后）互不相同、目录一致，
-// 且所有段的编码字段非空且一致。
+// 且编码字段逐段与首段一致。
 //
 // file_path 去重是安全前提：两条记录指向同一路径时，删除「其余段」会删掉刚被
 // 合并产物替换的首段文件，导致 DB 有行而文件消失。
@@ -140,7 +140,7 @@ func normalizeMergeBaseDir(dir string) string {
 // 编码字段必须一致（不同编码无法 concat copy，且说明段来自不同会话/设备）。
 //
 // 编码守卫允许某一侧为空（现场大量摄像头是纯视频，AudioCodec 为空），但要求：
-//   - 所有段两侧都为空 → 不可验证，跳过（记 Debug，见 Enqueue）；
+//   - 所有段两侧都为空 → 不可验证，跳过（Enqueue 会升为 Warn，见 segment_merge_task.go）；
 //   - 其余情况逐段与首段全等：某段有 audio codec、另一段为空即视为不一致。
 func shouldMerge(segs []m7s.RecordStream) bool {
 	if len(segs) < 2 {
@@ -571,15 +571,17 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		// 用 %w 保留阶段标注（C1 告警需要识别 commit）。
 		return fmt.Errorf("%w: %w", errMergeNotCommitted, mergeStage(mergeStageCommit, err))
 	}
-	if err := t.removeMergeMarker(ctx, storages[0], first, false); err != nil {
-		return mergeStage(mergeStageDelete, err)
-	}
+	// strict=false 只告警（合并结果已生效），返回值恒为 nil，不需要错误分支。
+	t.removeMergeMarker(ctx, storages[0], first, false)
 	if useLocal {
 		t.removeSegmentSidecars(localBase, localRel)
-		// 余段的对象（keepsegments=true 时保留）与 DB 行已在上一步处理，但它们的
-		// 恢复 sidecar 不在 record_streams 里，必须按段各自解析路径清理，否则启动
-		// 恢复会按旧索引为已删除的路径重新插行（收敛路径已这样做）。
-		t.removeDeletedSegmentSidecars(storages[0].(*storage.LocalStorage), segs[1:])
+		// 余段的对象与 DB 行已在上一步处理（keepsegments=true 时保留对象），
+		// 其恢复 sidecar 不在 record_streams 里，必须按段各自解析路径清理，
+		// 否则启动恢复会按旧索引为已删除的路径重新插行（收敛路径已这样做）。
+		// 保留原段对象排障时同样保留其 sidecar：否则被保留的对象失去恢复索引。
+		if !cfg.KeepSegments {
+			t.removeDeletedSegmentSidecars(storages[0].(*storage.LocalStorage), segs[1:])
+		}
 	}
 	return nil
 }
@@ -628,13 +630,15 @@ func (t *SegmentMergeTask) convergeMerge(ctx context.Context, cfg mergeSettings,
 		// 保留标记：DB 仍是陈旧状态，下次合并继续收敛（同样可安全重登记）。
 		return fmt.Errorf("%w: %w", errMergeNotCommitted, mergeStage(mergeStageCommit, err))
 	}
-	if err := t.removeMergeMarker(ctx, storages[0], segs[0], false); err != nil {
-		return mergeStage(mergeStageDelete, err)
-	}
+	// strict=false 只告警（合并结果已生效），返回值恒为 nil。
+	t.removeMergeMarker(ctx, storages[0], segs[0], false)
 	if useLocal {
 		local := storages[0].(*storage.LocalStorage)
 		t.removeSegmentSidecars(localBase, localRel)
-		t.removeDeletedSegmentSidecars(local, toDelete)
+		// keepsegments=true 时余段对象被保留，其恢复索引也必须保留。
+		if !cfg.KeepSegments {
+			t.removeDeletedSegmentSidecars(local, toDelete)
+		}
 	}
 	return nil
 }
@@ -661,7 +665,7 @@ func openLocalRoot(local *storage.LocalStorage, path string, storageLevel int) (
 // readMergeMarker 读取首段的合并标记；标记不存在返回 (nil, nil)。
 // 除「不存在」外的任何读取/解码错误都返回错误——标记损坏时不得盲合并。
 func (t *SegmentMergeTask) readMergeMarker(ctx context.Context, st storage.Storage, seg m7s.RecordStream) (*segmentMergeMarker, error) {
-	path := seg.FilePath + mergeMarkerSuffix
+	path := markerPathFor(seg.FilePath)
 	var data []byte
 	if local, ok := st.(*storage.LocalStorage); ok {
 		root, rel, err := openLocalRoot(local, path, seg.StorageLevel)
@@ -713,7 +717,7 @@ func (t *SegmentMergeTask) writeMergeMarker(ctx context.Context, st storage.Stor
 	if err != nil {
 		return err
 	}
-	path := seg.FilePath + mergeMarkerSuffix
+	path := markerPathFor(seg.FilePath)
 	if local, ok := st.(*storage.LocalStorage); ok {
 		root, rel, err := openLocalRoot(local, path, seg.StorageLevel)
 		if err != nil {
@@ -737,7 +741,7 @@ func (t *SegmentMergeTask) writeMergeMarker(ctx context.Context, st storage.Stor
 // 残留标记最坏只会让下一轮多做一次无害的「相等→重做」；strict=true 用于前置
 // 清理旧标记，失败必须中止，避免在未知状态下继续替换首段。
 func (t *SegmentMergeTask) removeMergeMarker(ctx context.Context, st storage.Storage, seg m7s.RecordStream, strict bool) error {
-	path := seg.FilePath + mergeMarkerSuffix
+	path := markerPathFor(seg.FilePath)
 	var err error
 	if local, ok := st.(*storage.LocalStorage); ok {
 		root, rel, locErr := openLocalRoot(local, path, seg.StorageLevel)

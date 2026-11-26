@@ -676,7 +676,11 @@ func TestPendingMergeConcurrentSegmentCount(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				it.segments.Add(1) // 模拟 tick goroutine 的续录计段
+				// 段数停在收集上限以内：超过上限的 expected 会被「永远无法满足」
+				// 守卫直接跳过，本用例只关心跨 goroutine 读写与单流条目上限。
+				if it.segments.Load() < 50 {
+					it.segments.Add(1) // 模拟 tick goroutine 的续录计段
+				}
 			}
 		}
 	}()

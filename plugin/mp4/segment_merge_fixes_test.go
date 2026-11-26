@@ -656,3 +656,196 @@ func TestAcquireMergeSlotRejectsCanceledContext(t *testing.T) {
 
 // 编译期确认：FIX-3 引入的收集函数类型可被生产实现与注入实现共用。
 var _ segmentCollector = collectMergeSegments
+
+// TestTrackPendingMergeSkipsFragmentedRecording 钉住第二轮三轴 I1：fragment>0
+// 产生的段是用户显式配置的分片链，不得登记待合并——否则恰好两个分片时会被
+// A2 的「段数严格相等」判据当成续录多段，拼成单文件并删除分片行与对象。
+//
+// 删掉 trackPendingMergeUntil 里的 Fragment 守卫 → 本用例第一步变红。
+func TestTrackPendingMergeSkipsFragmentedRecording(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	fragmented := newTestResumeIntent("live/frag", time.Now().Add(-time.Minute), 2)
+	fragmented.conf = config.Record{Fragment: time.Minute, Duration: time.Hour, FilePath: "cam"}
+	p.trackPendingMerge(fragmented)
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("pending merges for a fragmented recording = %d, want 0", n)
+	}
+
+	// 同一路径未配置分片时必须照常登记：守卫只认 Fragment，不误伤普通续录。
+	plain := newTestResumeIntent("live/frag", time.Now().Add(-time.Minute), 2)
+	plain.conf = config.Record{Duration: time.Hour, FilePath: "cam"}
+	p.trackPendingMerge(plain)
+	if n := len(p.pendingMerges.snapshot()); n != 1 {
+		t.Fatalf("pending merges for a plain recording = %d, want 1", n)
+	}
+}
+
+// TestTrackPendingMergeSkipsExpectedBeyondLimit 钉住第二轮三轴效率项：期望段数
+// 超过收集上限的条目永远不可能满足严格相等判据，登记它只会 5s 一轮空转到
+// deadline。应直接跳过并告警。
+func TestTrackPendingMergeSkipsExpectedBeyondLimit(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	p.RecordConfig.AutoResume.MaxSegments = 2
+	it := newTestResumeIntent("live/limit", time.Now().Add(-time.Minute), 3)
+	it.conf = config.Record{Duration: time.Hour, FilePath: "cam"}
+	p.trackPendingMerge(it)
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("pending merges with expected beyond limit = %d, want 0", n)
+	}
+}
+
+// TestAutoResumeGiveUpKeepsReplacedIntent 钉住第二轮三轴 I2：看护 Tick 用快照
+// 决策，期间 /mp4/api/start 可能已替换意图；旧快照的 giveUp 不得按 streamPath
+// 删除新意图，也不得为新意图登记旧窗口的合并。
+//
+// 把 removeIf 改回 remove(it.streamPath) → 本用例第一条断言变红。
+func TestAutoResumeGiveUpKeepsReplacedIntent(t *testing.T) {
+	now := time.Now()
+	p := newPendingMergeTestPlugin()
+	p.RecordConfig.AutoResume.MaxWait = 5 * time.Minute
+	old := newTestResumeIntent("live/a", now.Add(-time.Minute), 1)
+	old.waitingSince = now.Add(-10 * time.Minute)
+	p.resumeStore.put(old)
+	replacement := newTestResumeIntent("live/a", now, 1)
+
+	p.autoResumeTickWith(
+		func(string) bool {
+			// snapshot 之后、giveUp 之前替换意图，复现并发 /mp4/api/start。
+			p.resumeStore.put(replacement)
+			return false
+		},
+		func(string) bool { return false },
+		func(*resumeIntent) { t.Fatal("give-up intent must not be resumed") },
+		now,
+	)
+
+	if !p.resumeStore.isCurrent(replacement) {
+		t.Fatal("stale give-up removed the replacement intent")
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("stale give-up registered %d pending merges for the new intent, want 0", n)
+	}
+}
+
+// TestResumeStoreConditionalRemoval 钉住指针比对的删除语义：removeIf/takeIf
+// 只能作用于当前意图；被替换后的旧指针不得删掉新意图。
+func TestResumeStoreConditionalRemoval(t *testing.T) {
+	var s autoResumeStore
+	old := newTestResumeIntent("live/a", time.Now(), 1)
+	cur := newTestResumeIntent("live/a", time.Now(), 1)
+	s.put(old)
+	s.put(cur)
+
+	if s.removeIf(old) {
+		t.Fatal("removeIf removed an intent that was no longer current")
+	}
+	if oldIt, ok := s.takeIf(old); ok || oldIt != nil {
+		t.Fatal("takeIf took an intent that was no longer current")
+	}
+	if !s.isCurrent(cur) {
+		t.Fatal("conditional removal evicted the current intent")
+	}
+	if got, ok := s.takeIf(cur); !ok || got != cur {
+		t.Fatalf("takeIf(current) = %v, %v; want the current intent", got, ok)
+	}
+	if s.isCurrent(cur) {
+		t.Fatal("takeIf(current) left the intent behind")
+	}
+}
+
+// TestTickPendingMergesWaitsForPendingUploads 钉住第二轮三轴 I3：段已定稿但对象
+// 尚未上传成功（上传失败 + 延迟入库）时不得入队——现在合并会在下载阶段 404、
+// 条目已被消费，补传成功后也不会再合并。补传成功后必须恢复入队。
+//
+// 删掉 tick 里的 pendingUploadBlocked 判断 → 第一步就入队，本用例变红。
+func TestTickPendingMergesWaitsForPendingUploads(t *testing.T) {
+	now := time.Now()
+	p := newPendingMergeTestPlugin()
+	db := newSegmentMergeTestDB(t)
+	p.DB = db
+	upload := &m7s.UploadTask{StreamPath: "live/a", ObjectKey: "cam/a.mp4", Status: m7s.UploadStatusFailed}
+	if err := db.Create(upload).Error; err != nil {
+		t.Fatalf("create upload task: %v", err)
+	}
+	p.pendingMerges.put(pendingMerge{
+		streamPath: "live/a", since: now.Add(-time.Hour), until: now.Add(-time.Minute),
+		expected: 2, deadline: now.Add(10 * time.Minute),
+	})
+	var enqueued []mergeRequest
+	collect := func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
+		return emptySegments(2), nil
+	}
+	enqueue := func(r mergeRequest) { enqueued = append(enqueued, r) }
+
+	p.tickPendingMerges(now, collect, enqueue)
+	if len(enqueued) != 0 {
+		t.Fatalf("enqueued %d merges while an upload is still pending, want 0", len(enqueued))
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 1 {
+		t.Fatalf("pending entries after blocked tick = %d, want 1 (must be kept)", n)
+	}
+
+	// 补传成功：同一轮 Tick 必须恢复入队并删除条目。
+	if err := db.Model(upload).Update("status", m7s.UploadStatusSuccess).Error; err != nil {
+		t.Fatalf("mark upload success: %v", err)
+	}
+	p.tickPendingMerges(now.Add(time.Second), collect, enqueue)
+	if len(enqueued) != 1 {
+		t.Fatalf("enqueued %d merges after the upload succeeded, want 1", len(enqueued))
+	}
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("pending entries after successful enqueue = %d, want 0", n)
+	}
+}
+
+// failingDownloadBackend 让下载阶段失败，用于验证 download 错误会重登记。
+type failingDownloadBackend struct{ *fakeMergeBackend }
+
+func (b *failingDownloadBackend) DownloadTo(ctx context.Context, path, localPath string) error {
+	b.record("download:" + path)
+	return errors.New("object not found")
+}
+
+var _ storage.Downloader = (*failingDownloadBackend)(nil)
+
+// TestMergeTaskRequeuesOnDownloadFailure 钉住第二轮三轴 I3 的补充路径：下载阶段
+// 失败时尚未替换/删除任何段，必须把同一窗口重新登记（暂时性存储故障可自愈）。
+//
+// 删掉 Go 里 mergeStageDownload 的重登记分支 → 条目数为 0，本用例变红。
+func TestMergeTaskRequeuesOnDownloadFailure(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	backend := &fakeMergeBackend{sizes: map[string]int64{"cam/a.mp4": 1, "cam/b.mp4": 1}}
+	p := &MP4Plugin{Plugin: m7s.Plugin{DB: db}}
+	p.RecordConfig.AutoResume.Enable = true
+	p.RecordConfig.AutoResume.Merge.Enable = true
+	p.RecordConfig.AutoResume.Merge.TempDir = t.TempDir()
+	p.RecordConfig.AutoResume.Merge.SettleTimeout = 10 * time.Minute
+	q := &SegmentMergeQueue{
+		plugin: p,
+		storageResolver: func(string) (storage.Storage, error) {
+			return &failingDownloadBackend{fakeMergeBackend: backend}, nil
+		},
+	}
+	q.collect = collectMergeSegments
+
+	segs := insertMergeRecords(t, db, "cam/obj", "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+	since := time.Now().Add(-time.Hour)
+	until := time.Now().Add(time.Minute)
+	task := &SegmentMergeTask{
+		queue: q, streamPath: "cam/obj", since: since, until: until,
+		expected: 2, segments: segs, done: make(chan struct{}),
+	}
+	task.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := task.Go(); err != nil {
+		t.Fatalf("Go() = %v, want nil", err)
+	}
+	entries := p.pendingMerges.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("pending merge entries = %d, want 1 (download failure must be re-queued)", len(entries))
+	}
+	e := entries[0]
+	if e.streamPath != "cam/obj" || !e.since.Equal(since) || !e.until.Equal(until) || e.expected != 2 || e.retried != 1 {
+		t.Fatalf("re-queued entry = %+v, want the same window and retried=1", e)
+	}
+}

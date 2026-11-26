@@ -531,26 +531,28 @@ func TestApplyMergeResultHonorsCanceledContext(t *testing.T) {
 	}
 }
 
-// TestWarnSameStreamDifferentFile 钉住 B4：同流仍有活跃录制、而本次 start 指定
-// 了不同首段文件名时记 Warn；路径相同或录制已结束都不告警。
+// TestWarnSameStreamDifferentFile 钉住 B4：本次 start 指定了与旧意图不同的首段
+// 文件名时记 Warn（旧会话只合并到 cutoff 之前）；文件名相同或任一侧为空
+// （自动命名）都不告警。判据必须是文件名，不是输出目录。
 func TestWarnSameStreamDifferentFile(t *testing.T) {
 	cases := []struct {
-		name   string
-		active bool
-		old    string
-		new    string
-		want   bool
+		name string
+		old  string
+		new  string
+		want bool
 	}{
-		{"active with different name", true, "old/", "new/", true},
-		{"active with same name", true, "rec/", "./rec", false},
-		{"inactive with different name", false, "old/", "new/", false},
+		{"different file name", "a.mp4", "b.mp4", true},
+		{"same file name", "a.mp4", "a.mp4", false},
+		{"old auto-named", "", "b.mp4", false},
+		{"new auto-named", "a.mp4", "", false},
+		{"whitespace normalized", " a.mp4 ", "a.mp4", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &MP4Plugin{}
 			capture := &logCapture{}
 			p.Logger = slog.New(capture)
-			p.warnSameStreamDifferentFile(tc.active, "live/a", tc.old, tc.new)
+			p.warnSameStreamDifferentFile("live/a", tc.old, tc.new)
 			if _, ok := capture.find(slog.LevelWarn, "different file name"); ok != tc.want {
 				t.Fatalf("warn logged = %v, want %v", ok, tc.want)
 			}

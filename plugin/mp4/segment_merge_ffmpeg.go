@@ -124,7 +124,8 @@ func ffprobePath(ffmpegPath string) string {
 }
 
 // probeMergeDuration 用 ffprobe 读取合并产物的容器时长（秒）。用于给合并后的
-// record_streams.duration 填真实值——录制路径从不赋值 Duration，不能依赖它。
+// record_streams.duration 填真实值——录制期间 Event.Duration 会随帧推进
+// （毫秒），但那是单段时间轴，不能当作跨断续段的合并时长，必须重新探测。
 // 返回错误时调用方退化为段首末时间差，ffprobe 缺失不构成合并失败。
 func probeMergeDuration(ctx context.Context, ffmpegPath, file string) (time.Duration, error) {
 	cmd := exec.CommandContext(ctx, ffprobePath(ffmpegPath),

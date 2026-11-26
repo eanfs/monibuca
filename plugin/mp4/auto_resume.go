@@ -3,6 +3,7 @@ package plugin_mp4
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -79,6 +80,35 @@ func (s *autoResumeStore) remove(streamPath string) bool {
 	}
 	delete(s.m, streamPath)
 	return true
+}
+
+// removeIf 只删除仍是最新意图的 it（指针比对）。
+//
+// 看护 Tick 先 snapshot 再决策，期间 /mp4/api/start 可能已用新意图替换旧的。
+// 按 streamPath 删除会误删新意图，使新一场失去自动续录与结束时的合并登记；
+// 只有指针相同才说明这条决策针对的就是当前意图。
+func (s *autoResumeStore) removeIf(it *resumeIntent) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.m[it.streamPath]
+	if !ok || cur != it {
+		return false
+	}
+	delete(s.m, it.streamPath)
+	return true
+}
+
+// takeIf 与 take 相同，但只在 it 仍是最新意图时取走（指针比对）。
+// 用于「意图结束时登记待合并」：被新 start 替换后不得再消费新意图的状态。
+func (s *autoResumeStore) takeIf(it *resumeIntent) (*resumeIntent, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.m[it.streamPath]
+	if !ok || cur != it {
+		return nil, false
+	}
+	delete(s.m, it.streamPath)
+	return it, true
 }
 
 // take 取走并删除意图（ok=false 表示不存在）。
@@ -254,10 +284,9 @@ func (p *MP4Plugin) registerResumeIntentWithCutoff(streamPath string, conf confi
 	// until 用调用方在新录制启动前捕获的 cutoff，而不是 now（now 之后本场可能
 	// 已经写入并定稿了段）。
 	if old, ok := p.resumeStore.take(streamPath); ok {
-		// B4：同流仍有活跃录制、但本次 start 指定了不同的首段文件名时，旧会话的
-		// 段只会合并到 cutoff 之前（cutoff 之后写入的段属于旧会话但不进旧窗口），
-		// 记 Warn 便于现场核对为什么会出现多段残留。
-		p.warnSameStreamDifferentFile(p.hasActiveRecording(streamPath), streamPath, old.conf.FilePath, conf.FilePath)
+		// B4：本次 start 指定了与旧意图不同的首段文件名时记 Warn——旧会话只合并
+		// 到 cutoff 之前，现场需要据此解释为什么会出现多段残留。
+		p.warnSameStreamDifferentFile(streamPath, old.conf.FileName, conf.FileName)
 		p.trackPendingMergeUntil(old, cutoff)
 	}
 	if !p.RecordConfig.AutoResume.Enable || duration <= 0 {
@@ -277,14 +306,20 @@ func (p *MP4Plugin) registerResumeIntentWithCutoff(streamPath string, conf confi
 // forgetResumeIntent 取走并删除意图（用户主动 stop 或录制正常结束时调用）。
 // 返回被删除的意图（nil 表示本来就没有），供 StopRecord 区分「无录制但取消了
 // 待续录」与「完全不存在」，并据此登记多段合并。
-// warnSameStreamDifferentFile 在「同流仍有活跃录制、但本次 start 换了首段
-// 文件名」时记 Warn：旧会话只会合并到 cutoff 之前，现场需要据此解释残留段（B4）。
-func (p *MP4Plugin) warnSameStreamDifferentFile(active bool, streamPath, oldPath, newPath string) {
-	if !active || normalizeMergeFilePath(oldPath) == normalizeMergeFilePath(newPath) {
+// warnSameStreamDifferentFile 在「覆盖同流旧意图时本次 start 指定了不同的首段
+// 文件名」时记 Warn：旧会话只合并到 cutoff 之前，现场需要据此解释残留段（B4）。
+//
+// 判据必须是文件名，而不是 FilePath（它是输出目录）：同目录换文件名才是真正会
+// 产生两套首段的场景；仅换目录、文件名相同时没有歧义。任一侧为空（自动命名）
+// 时无法判定，不告警。
+func (p *MP4Plugin) warnSameStreamDifferentFile(streamPath, oldName, newName string) {
+	oldName = strings.TrimSpace(oldName)
+	newName = strings.TrimSpace(newName)
+	if oldName == "" || newName == "" || oldName == newName {
 		return
 	}
 	p.Warn("segment merge: same stream started again with a different file name; previous session merges only up to cutoff",
-		"streamPath", streamPath, "previousFilePath", oldPath, "filePath", newPath)
+		"streamPath", streamPath, "previousFileName", oldName, "fileName", newName)
 }
 
 func (p *MP4Plugin) forgetResumeIntent(streamPath string) *resumeIntent {
@@ -340,7 +375,9 @@ func (p *MP4Plugin) autoResumeTickWith(
 				resume(it)
 			}
 		case resumeActionGiveUp:
-			if p.resumeStore.remove(it.streamPath) {
+			// 按指针删除：snapshot 之后意图可能已被新 start 替换，按 streamPath
+			// 删除会误删新意图。只有删掉的确实是快照里的这条，才登记待合并。
+			if p.resumeStore.removeIf(it) {
 				if reason == resumeReasonDeadlineReached {
 					p.Debug("auto resume finished",
 						"streamPath", it.streamPath, "reason", reason, "segments", it.segments.Load())
@@ -400,7 +437,11 @@ func (p *MP4Plugin) resumeRecording(it *resumeIntent) {
 	remaining := time.Until(it.deadline)
 	if remaining <= 0 {
 		// 与其它意图结束点一致：先登记待合并（最后一段还要收尾），再删意图。
-		p.trackPendingMerge(p.forgetResumeIntent(it.streamPath))
+		// 按指针取走：快照之后意图可能已被新 start 替换，按 streamPath 取走会
+		// 消费掉新意图的状态。
+		if old, ok := p.resumeStore.takeIf(it); ok {
+			p.trackPendingMerge(old)
+		}
 		return
 	}
 	pub := p.livePublisher(it.streamPath)

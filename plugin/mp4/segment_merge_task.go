@@ -459,7 +459,12 @@ func (t *SegmentMergeTask) Go() error {
 			// 首段已被合并产物替换（本地 rename / 对象上传成功），只是 DB 事务
 			// 没提交。标记文件仍在，消费同一窗口重试即可收敛、不会重复拼接；
 			// 其它失败不重登记（重试不安全）。
-			t.requeueMerge(mergeRequeueReasonNotCommitted)
+			t.requeueNotCommittedMerge()
+		} else if stage, staged := mergeStageOf(err); staged && stage == mergeStageDownload {
+			// 下载阶段失败通常是暂时性的（对象尚未可见、网络抖动）：此时还没
+			// 替换/删除任何段，重登记是安全的。若对象确实已不存在，重试也会在
+			// 上限内放弃，数据保留多段。
+			t.requeueMerge(mergeRequeueReasonDownloadFailed)
 		}
 		// C1：只有存储层/DB 错误才发存储告警（description 带阶段）；
 		// ffmpeg/ffprobe/编码参数/标记不匹配等只保留上面的 Error 日志。
