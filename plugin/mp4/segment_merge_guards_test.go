@@ -184,58 +184,6 @@ func TestMergeQueueWarnsWhenCodecFieldsUnverifiable(t *testing.T) {
 	}
 }
 
-// TestMergeQueueRequiresExactExpected 钉住 A2：条数判据是严格相等，多一段（分片
-// 链/外来会话）与少一段（最后一段未定稿）都必须跳过，且不占用去重槽位。
-//
-// 把 `!=` 改回 `>` → 「fewer」子用例变红。
-func TestMergeQueueRequiresExactExpected(t *testing.T) {
-	since := time.Now()
-	twoSegs := mergeableTestSegments()
-
-	t.Run("equal enqueues", func(t *testing.T) {
-		h := newMergeQueueHarness()
-		h.collectReturns(twoSegs)
-		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: since, expected: 2})
-		if len(h.enqueued) != 1 {
-			t.Fatalf("enqueued = %d, want 1", len(h.enqueued))
-		}
-	})
-
-	t.Run("fewer than expected", func(t *testing.T) {
-		h := newMergeQueueHarness()
-		h.collectReturns(twoSegs[:1])
-		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: since, expected: 2})
-		if len(h.enqueued) != 0 {
-			t.Fatalf("enqueued = %d, want 0 when fewer segments than expected", len(h.enqueued))
-		}
-		if _, ok := h.queue.inflight.Load("cam/a"); ok {
-			t.Fatal("inflight slot leaked by the strict-equality guard")
-		}
-	})
-
-	t.Run("two of three expected", func(t *testing.T) {
-		// 两段本身满足 shouldMerge；只有「严格相等」能拒绝它们。把判据改回
-		// `>` 时这个子用例会入队而变红。
-		h := newMergeQueueHarness()
-		h.collectReturns(twoSegs)
-		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: since, expected: 3})
-		if len(h.enqueued) != 0 {
-			t.Fatalf("enqueued = %d, want 0 when 2 segments were collected for expected=3", len(h.enqueued))
-		}
-	})
-
-	t.Run("more than expected", func(t *testing.T) {
-		h := newMergeQueueHarness()
-		h.collectReturns(append(append([]m7s.RecordStream(nil), twoSegs...), m7s.RecordStream{
-			FilePath: "cam/a-003.mp4", StorageType: "s3", Type: "mp4", AudioCodec: "aac", VideoCodec: "h264",
-		}))
-		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: since, expected: 2})
-		if len(h.enqueued) != 0 {
-			t.Fatalf("enqueued = %d, want 0 when more segments than expected", len(h.enqueued))
-		}
-	})
-}
-
 // TestMergeQueueRejectsHighLevelAndForeignDir 钉住 A2.1/A2.4：high 级事件录像与
 // 不在本次录制输出目录下的段都不得入队。
 func TestMergeQueueRejectsHighLevelAndForeignDir(t *testing.T) {
@@ -666,7 +614,8 @@ func TestRegisterResumeIntentAlwaysTakesOldIntent(t *testing.T) {
 }
 
 // TestMergeTaskRequeueIsBoundedForSkippedMerge 钉住 B2/C1 的衔接：任务侧跳过
-// 重登记同样受 maxMergeRequeueAttempts 限制，超限后记 Error 并放弃。
+// （暂时性原因）重登记受 maxMergeRequeueTotalAttempts 限制，超限后记 Error 并
+// 放弃；它不消耗收敛预算，但总次数仍有界，避免条目永不淘汰。
 func TestMergeTaskRequeueIsBoundedForSkippedMerge(t *testing.T) {
 	p := newPendingMergeTestPlugin()
 	capture := &logCapture{}
@@ -676,7 +625,7 @@ func TestMergeTaskRequeueIsBoundedForSkippedMerge(t *testing.T) {
 		since:      time.Now().Add(-time.Hour),
 		until:      time.Now().Add(-time.Minute),
 		expected:   2,
-		retried:    maxMergeRequeueAttempts,
+		attempts:   maxMergeRequeueTotalAttempts,
 	}
 	task.Logger = slog.New(capture)
 

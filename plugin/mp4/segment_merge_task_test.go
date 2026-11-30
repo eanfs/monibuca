@@ -46,6 +46,9 @@ func newMergeQueueHarness() *mergeQueueHarness {
 	q.addTask = func(t *SegmentMergeTask) {
 		h.enqueued = append(h.enqueued, t)
 	}
+	// 注入的 collect 不查库（plugin.DB 为 nil），未定稿计数同样走注入实现，
+	// 默认「窗口内全部已定稿」；需要覆盖未定稿分支的用例自行改写。
+	q.unsettled = func(*gorm.DB, string, time.Time, time.Time) (int64, error) { return 0, nil }
 	h.queue = q
 	return h
 }

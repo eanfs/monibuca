@@ -39,8 +39,10 @@ type pendingMerge struct {
 	// 开片时刻，可能晚于 until，导致该段被自己的窗口排除（仅此场景，且需要
 	// 开片入库失败 + 对象存储延迟写库同时发生）。
 	until time.Time
-	// expected 是期望段数（= max(resumeIntent.segments, 2)，首段计入）。
-	// Enqueue 要求窗口内实际段数与之严格相等。
+	// expected 是登记时的续录会话数（= max(resumeIntent.segments, 2)，首段计入）。
+	// 只用于日志与「超过合并段数上限提前放弃」的判断；是否已收尾由 Enqueue 用
+	// “窗口内没有 end_time 为空的段”判定（见 countUnsettledMergeSegments），
+	// 不再要求实际段数与之严格相等。
 	expected int
 	// baseDir 是本次录制意图的输出目录（conf.FilePath 规范化后），作为段归属
 	// 守卫的一部分；空或 "." 表示未指定。
@@ -49,6 +51,10 @@ type pendingMerge struct {
 	// 仅 requeueNotCommittedMerge 会增加）。达到 maxMergeRequeueAttempts 后不再
 	// 重登记，避免标记损坏/DB 长期故障时无限重试。
 	retried int
+	// attempts 是该窗口因任何原因重新登记的累计次数。暂时性原因（下载失败、
+	// 流又开始录制、段集合变化）不消耗收敛预算 retried，但也要有界：超过
+	// maxMergeRequeueTotalAttempts 后放弃。
+	attempts int
 	// retryAfter 是重登记后的退避到期时刻（零值=无退避）：Tick 在到期前保留条目，
 	// 不收集也不入队。若没有退避，3 次预算会在约 3 个 Tick（~15s）内烧完，
 	// 持续十几秒以上的写侧故障（磁盘满/写锁）就会被永久放弃。
@@ -268,8 +274,8 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 		return
 	}
 	// 显式分片（fragment>0）产生的段属于用户配置的分片链，不是断流续录的多段：
-	// 不得合并。否则恰好 2 个分片时会被 A2 的「段数严格相等」判据当成续录多段，
-	// 拼成单文件并删除用户显式配置的分片行与对象。续录任务沿用首会话的 Fragment，
+	// 一律不登记合并（由本守卫显式排除，不依赖段数判据），否则分片链会被拼成
+	// 单文件并删除用户显式配置的分片行与对象。续录任务沿用首会话的 Fragment，
 	// 因此任一意图结束点都会命中本守卫。
 	if it.conf.Fragment > 0 {
 		p.Debug("segment merge: skip fragmented recording",
@@ -283,12 +289,12 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 			"streamPath", it.streamPath)
 		return
 	}
-	// 首段计入；单段本身没有可合并内容，expected 取 2 让「再来一段就合并」的
-	// 判据成立，同时避免记录 0/1 造成「永远达不到」的误读。
+	// 首段计入；单段本身没有可合并内容，expected 取 2 让日志读起来是「再来一段
+	// 就合并」，同时避免记录 0/1 造成误读。
 	segments := int(it.segments.Load())
 	expected := max(segments, 2)
-	// 期望段数超过收集上限时，严格相等判据永远无法满足：条目只会以 5s 一轮
-	// 空转到 deadline 才 Warn 放弃。直接不登记并说明原因。
+	// 会话数超过合并段数上限时本场注定无法合并（Enqueue 会以 too many segments
+	// 永久拒绝）：不登记，避免条目每 5s 空转到 deadline 才放弃。
 	if limit := p.pendingMergeLimit(); limit > 0 && expected > limit {
 		p.Warn("segment merge: skip pending merge, expected segments exceed the merge limit",
 			"streamPath", it.streamPath, "expected", expected, "limit", limit)
@@ -347,11 +353,12 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 // 也入队」的抢跑分支。
 // 未到期、不活跃时：
 //   - 收集段（limit 与队列段数上限同语义，队列未注册时为 0）；
-//   - 段数 >= 2 且**严格等于**期望 → 入队（A2：多/少都说明归属不确定）；
-//   - 其余保留，段数变化时记一条 Debug；到期仍不相等则放弃（数据完整保留）。
+//   - 段数 >= 2 即交给入队：Enqueue 用「窗口内没有未定稿的段」判定是否已收尾
+//     （见 countUnsettledMergeSegments），不再要求段数与续录会话数严格相等；
+//   - 其余保留，段数变化时记一条 Debug；到期仍不足两段则放弃（数据完整保留）。
 func (p *MP4Plugin) tickPendingMerges(now time.Time,
 	collect func(db *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error),
-	enqueue func(mergeRequest) bool,
+	enqueue func(mergeRequest) (accepted, retryable bool),
 ) {
 	if !p.RecordConfig.AutoResume.Merge.Enable {
 		return
@@ -418,26 +425,25 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 			continue
 		}
 		count := len(segs)
-		// A2 的条数判据是严格相等：多一段说明混进分片链/外来会话，少一段说明
-		// 最后一段未定稿。两种都不得入队（宁可不合，不可错合）。
-		if count >= 2 && count == e.expected {
+		// 定稿判据不再看段数是否严格等于续录会话数（expected 只是信息量，见
+		// mergeRequest）：一帧未收到的会话、被 minduration 丢弃的碎片都不留下行，
+		// 严格相等会让整场永远无法满足。这里只做便宜的「至少两段」预判，
+		// 「窗口内是否还有未定稿的段」由 Enqueue 用 countUnsettledMergeSegments
+		// 权威判定（未定稿说明最后一段仍在上传/重写，必须继续等）。
+		if count >= 2 {
 			// 段已定稿但对象还没上传成功（上传失败 + 延迟入库）：现在合并会在
 			// 下载阶段 404 并永久丢掉这一场。保留条目，等补传调度完成。
-			if p.pendingUploadBlocked(e.streamPath, e.since) {
+			if p.pendingUploadBlocked(e.streamPath, segs) {
 				p.keepPendingMergeForPendingUpload(e, now, expired)
 				continue
 			}
-			p.enqueuePendingMerge(e, count, enqueue)
+			p.enqueuePendingMerge(e, count, expired, enqueue)
 			continue
 		}
 		if expired {
-			if count >= 2 {
-				p.Warn("segment merge: settle timeout, segment count does not match intent, giving up",
-					"streamPath", e.streamPath, "segments", count, "expected", e.expected)
-				p.pendingMerges.removeIf(e.streamPath, e.gen)
-			} else if p.pendingMerges.removeIf(e.streamPath, e.gen) {
-				// 单段录制（或最后一段始终没定稿）是常态：到期放弃用 Debug，
-				// 不与真正的异常抢告警。
+			// 到期仍不足两段（单段录制，或最后一段始终没有定稿）是常态：放弃用
+			// Debug，不与真正的异常抢告警。数据完整保留（多段）。
+			if p.pendingMerges.removeIf(e.streamPath, e.gen) {
 				p.Debug("segment merge: settle timeout, giving up pending merge",
 					"streamPath", e.streamPath, "segments", count, "expected", e.expected)
 			}
@@ -454,35 +460,44 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 //
 // 先核对：条目在 collect 期间可能已被删除（另一条路径已处理/放弃），此时不能再
 // 入队。
-// 再判队列空闲：同流已有合并在进行时，队列会拒绝本次请求，而入队结果无法回传，
-// 删除条目就等于静默丢失这一场合并；此时保留条目，等合并完成后的下一轮再试
-// （队列的 inflight 由任务退出 defer / OnDispose 保证释放）。测试注入 enqueue
-// 且未注册队列时无此判据，同批多个条目会依次入队（由真实队列的去重兜底）。
-// 后删除：入队本身是同步的（Enqueue 内部再收集一次），删除放在其后才不会出现
-// 「条目已删、入队失败」。入队被 Enqueue 内部拒绝（超出段数上限 / shouldMerge
-// 为假）时不做重试——这些都不是暂时性失败，仅记 Debug。
-func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(mergeRequest) bool) {
+// 再判队列空闲：同流已有合并在进行时队列必然拒绝（inflight 去重），属于暂时性，
+// 保留条目等合并结束后下一轮再试（队列的 inflight 由任务退出 defer / OnDispose
+// 保证释放）。测试注入 enqueue 且未注册队列时无此判据，同批多个条目会依次入队
+// （由真实队列的去重兜底）。
+// 后删除：入队本身是同步的（Enqueue 内部再收集一次），删除放在成功接纳之后，
+// 才不会出现「条目已删、入队失败」。
+//
+// 拒绝分两类处理（见 Enqueue 文档）：retryable=true 保留到下一轮；retryable=false
+// 是确定性拒绝（编码/存储类型/目录不一致、编码字段全空、参数非法），同样的输入
+// 下一轮必然再次失败——此时必须立即删除条目并 Warn，否则它会每 5s 空转两次 DB
+// 查询直到进程退出，并占满单流 8 条上限。expired=true 且仍是暂时性拒绝时同样
+// 放弃（宁可不合，不可永驻），数据保留多段。
+func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, expired bool, enqueue func(mergeRequest) (bool, bool)) {
 	if !p.pendingMerges.has(e.streamPath, e.gen) {
 		p.Debug("segment merge: pending entry removed before enqueue, skipping",
 			"streamPath", e.streamPath, "expected", e.expected)
 		return
 	}
 	if p.mergeQueueBusy(e.streamPath) {
-		p.Debug("segment merge: same stream still merging, keeping pending entry",
-			"streamPath", e.streamPath, "since", e.since, "until", e.until)
+		p.keepOrDropPendingMerge(e, expired, "same stream still merging")
+		return
+	}
+	accepted, retryable := enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected, baseDir: e.baseDir, retried: e.retried, attempts: e.attempts})
+	if !accepted {
+		if !retryable {
+			if p.pendingMerges.removeIf(e.streamPath, e.gen) {
+				p.Warn("segment merge: pending merge dropped, request permanently rejected",
+					"streamPath", e.streamPath, "expected", e.expected,
+					"since", e.since, "until", e.until)
+			}
+			return
+		}
+		p.keepOrDropPendingMerge(e, expired, "queue did not accept request")
 		return
 	}
 	p.Info("segment merge enqueued from pending table",
 		"streamPath", e.streamPath, "segments", count, "expected", e.expected,
 		"since", e.since, "until", e.until)
-	if !enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected, baseDir: e.baseDir, retried: e.retried}) {
-		// 队列未接纳（同流合并竞态 / Enqueue 内部 collect 瞬时失败等）：绝不删除条目。
-		// 删掉就等于这一场永远不再合并；保留后下一轮 Tick 会重试，最迟到 deadline
-		// 放弃（数据完整保留多段）。Enqueue 内部已记录本次拒绝的可见日志。
-		p.Debug("segment merge: queue did not accept request, keeping pending entry",
-			"streamPath", e.streamPath, "expected", e.expected)
-		return
-	}
 	if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
 		// 入队期间条目已被删除（例如并发的 StopRecord 路径处理过）：只记 Debug，
 		// 同流的其它条目不受影响。
@@ -491,10 +506,32 @@ func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(
 	}
 }
 
+// keepOrDropPendingMerge 处理「暂时性拒绝」：未到期则保留到下一轮，到期则删除并
+// Warn。理由见 enqueuePendingMerge 文档。
+func (p *MP4Plugin) keepOrDropPendingMerge(e pendingMerge, expired bool, reason string) {
+	if !expired {
+		p.Debug("segment merge: queue did not accept request, keeping pending entry",
+			"streamPath", e.streamPath, "expected", e.expected, "reason", reason)
+		return
+	}
+	if p.pendingMerges.removeIf(e.streamPath, e.gen) {
+		p.Warn("segment merge: settle timeout, pending merge never accepted, giving up",
+			"streamPath", e.streamPath, "expected", e.expected,
+			"since", e.since, "until", e.until, "reason", reason)
+	}
+}
+
 // maxMergeRequeueAttempts 是同一窗口因「首段已替换但 DB 未提交」重新登记的次数
 // 上限。超过后放弃并记 Error：首段已被替换而 DB 始终无法提交，继续重试只会每轮
 // 重复失败并占用合并名额，必须人工核对标记文件与 DB。
 const maxMergeRequeueAttempts = 3
+
+// maxMergeRequeueTotalAttempts 是同一窗口因任何原因重新登记的总次数上限。
+// 下载失败、流又开始录制、段集合变化属于暂时性条件，不消耗收敛预算（否则几次
+// S3 503 就会把「首段已替换但 DB 未提交」的收敛名额烧光）；但没有上限时每次
+// 重登记都会把 deadline 推后 SettleTimeout，条目可能永不淘汰。12 次 × 1 分钟
+// 退避与「录制活跃续期上限」保持一致。
+const maxMergeRequeueTotalAttempts = 12
 
 // mergeRequeueBackoff 是两次「DB 未提交」重登记之间的最小间隔。上限 3 次配合
 // 1 分钟退避，有效重试窗口约 3 分钟；没有退避时 3 次预算约 15s（3 个看护 Tick）
@@ -536,11 +573,26 @@ func (t *SegmentMergeTask) requeueMerge(reason string) {
 	if len(t.segments) > 0 {
 		markerPath = markerPathFor(t.segments[0].FilePath)
 	}
-	if t.retried >= maxMergeRequeueAttempts {
+	if reason == mergeRequeueReasonNotCommitted && t.retried >= maxMergeRequeueAttempts {
 		t.Error("segment merge: giving up "+reason+" after repeated re-queues, manual action required",
 			"streamPath", t.streamPath, "since", t.since, "until", t.until,
-			"reason", reason, "attempts", t.retried, "markerPath", markerPath)
+			"reason", reason, "attempts", t.attempts, "convergenceAttempts", t.retried,
+			"markerPath", markerPath)
 		return
+	}
+	if t.attempts >= maxMergeRequeueTotalAttempts {
+		t.Error("segment merge: giving up "+reason+" after repeated re-queues, manual action required",
+			"streamPath", t.streamPath, "since", t.since, "until", t.until,
+			"reason", reason, "attempts", t.attempts,
+			"maxAttempts", maxMergeRequeueTotalAttempts, "markerPath", markerPath)
+		return
+	}
+	// 只有收敛原因消耗 retried 预算；暂时性原因只累加总次数。
+	nextRetried := t.retried
+	maxAttempts := maxMergeRequeueTotalAttempts
+	if reason == mergeRequeueReasonNotCommitted {
+		nextRetried++
+		maxAttempts = maxMergeRequeueAttempts
 	}
 	settle := t.queue.plugin.mergeSettleTimeout()
 	deadline := time.Now().Add(settle)
@@ -550,7 +602,8 @@ func (t *SegmentMergeTask) requeueMerge(reason string) {
 		until:      t.until,
 		expected:   t.expected,
 		baseDir:    t.baseDir,
-		retried:    t.retried + 1,
+		retried:    nextRetried,
+		attempts:   t.attempts + 1,
 		retryAfter: time.Now().Add(mergeRequeueBackoff),
 		deadline:   deadline,
 	})
@@ -561,8 +614,8 @@ func (t *SegmentMergeTask) requeueMerge(reason string) {
 	}
 	t.Warn("segment merge: merge re-queued for retry",
 		"streamPath", t.streamPath, "since", t.since, "until", t.until,
-		"reason", reason, "attempt", t.retried+1, "maxAttempts", maxMergeRequeueAttempts,
-		"retryBy", deadline, "markerPath", markerPath)
+		"reason", reason, "attempt", t.attempts+1, "maxAttempts", maxAttempts,
+		"convergenceAttempts", nextRetried, "retryBy", deadline, "markerPath", markerPath)
 }
 
 // mergeQueueBusy 报告合并队列是否已有同一 streamPath 的合并在进行。
@@ -605,26 +658,35 @@ func (p *MP4Plugin) mergeSettleTimeout() time.Duration {
 // 即使补传随后成功也不会再合并——正好落在本功能最想覆盖的「网络抖动/IO 风暴
 // 导致上传失败」场景。命中时保留待合并条目，等补传调度完成。
 //
-// 只统计「本次窗口内、仍会自动重试」的任务：
-//   - upload_tasks 行成功后不删除，失败行在补传耗尽后也永久保留（status=3）。
-//     不限定 created_at 会让该流历史上任何一条陈旧失败行永久停掉它的合并；
-//   - retry_count >= max_retries 的行不会再被补传调度处理，等它们只会把条目
-//     拖到续期上限后放弃；此时让合并照常尝试，下载失败会走可见的重登记告警。
+// 只统计「本次窗口内的段、仍会自动重试」的任务：
+//   - 用 object_key 精确匹配本次收集到的段（与 record_streams.file_path 同源）。
+//     只按 stream_path + created_at 下界过滤会让同流下一场刚产生的失败行
+//     （created_at 晚于本场 until）永久推迟本场合并；而 created_at 上界又不能
+//     取 until——最后一段的上传失败行天然产生于意图结束之后。按段对象键匹配
+//     同时解决两个方向；
+//   - upload_tasks 行成功后不删除，失败行在补传耗尽后也永久保留（status=3），
+//     因此必须加 status 与 retry_count < max_retries 过滤。
 //
 // 查询失败按「无待传」处理（与没有该守卫时行为一致），不能因一次 DB 抖动
 // 永久卡住合并。
-func (p *MP4Plugin) pendingUploadBlocked(streamPath string, since time.Time) bool {
-	if p.DB == nil || streamPath == "" {
+func (p *MP4Plugin) pendingUploadBlocked(streamPath string, segs []m7s.RecordStream) bool {
+	if p.DB == nil || streamPath == "" || len(segs) == 0 {
 		return false
 	}
-	query := p.DB.Model(&m7s.UploadTask{}).
-		Where("stream_path = ? AND status <> ? AND retry_count < max_retries",
-			streamPath, m7s.UploadStatusSuccess)
-	if !since.IsZero() {
-		query = query.Where("created_at >= ?", since.Add(-segmentLookbackSlack))
+	keys := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		if seg.FilePath != "" {
+			keys = append(keys, seg.FilePath)
+		}
+	}
+	if len(keys) == 0 {
+		return false
 	}
 	var n int64
-	err := query.Count(&n).Error
+	err := p.DB.Model(&m7s.UploadTask{}).
+		Where("stream_path = ? AND status <> ? AND retry_count < max_retries AND object_key IN ?",
+			streamPath, m7s.UploadStatusSuccess, keys).
+		Count(&n).Error
 	if err != nil {
 		p.Debug("segment merge: query pending uploads failed, assuming none",
 			"streamPath", streamPath, "error", err)

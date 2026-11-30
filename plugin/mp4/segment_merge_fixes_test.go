@@ -288,8 +288,11 @@ func TestMergeTaskSkipsWhenStreamRecordingAgain(t *testing.T) {
 	if entries[0].streamPath != env.pub.StreamPath || entries[0].expected != 2 {
 		t.Fatalf("re-queued entry = %+v, want streamPath=%q expected=2", entries[0], env.pub.StreamPath)
 	}
-	if entries[0].retried != 1 || entries[0].retryAfter.IsZero() {
-		t.Fatalf("re-queued entry retried=%d retryAfter=%v, want 1 with backoff", entries[0].retried, entries[0].retryAfter)
+	// 暂时性原因只累加总次数（attempts），不消耗「首段已替换但 DB 未提交」的收敛
+	// 预算（retried）——否则一次活跃录制跳过就会挤掉后续真正需要收敛的重试。
+	if entries[0].retried != 0 || entries[0].attempts != 1 || entries[0].retryAfter.IsZero() {
+		t.Fatalf("re-queued entry retried=%d attempts=%d retryAfter=%v, want retried=0 attempts=1 with backoff",
+			entries[0].retried, entries[0].attempts, entries[0].retryAfter)
 	}
 }
 
@@ -365,9 +368,9 @@ func TestMergeTaskRequeuesWhenDBNotCommitted(t *testing.T) {
 	// （重登记带 1 分钟 retryAfter，退避未到的 tick 只会保留条目。）
 	failUpdate.Store(false)
 	var reqs []mergeRequest
-	p.tickPendingMerges(time.Now().Add(mergeRequeueBackoff+time.Second), collectMergeSegments, func(req mergeRequest) bool {
+	p.tickPendingMerges(time.Now().Add(mergeRequeueBackoff+time.Second), collectMergeSegments, func(req mergeRequest) (bool, bool) {
 		reqs = append(reqs, req)
-		return true
+		return true, true
 	})
 	if len(reqs) != 1 {
 		t.Fatalf("enqueued = %v, want 1 after DB recovered", reqs)
@@ -439,10 +442,15 @@ func TestMergeTaskSkipsWhenSegmentSetChangedBeforeMerge(t *testing.T) {
 	}
 }
 
-// TestMergeQueueSkipsSegmentsExceedingExpected 钉住 FIX-3 的第一道防线：窗口内
-// 段数超过本次录制意图的期望段数（显式 fragment 分片链 / 上一场会话 / 同流另一路
-// 录制）时不得入队，也不占槽位；expected=0（未知）时不拦。
-func TestMergeQueueSkipsSegmentsExceedingExpected(t *testing.T) {
+// TestMergeQueueAcceptsSegmentsBeyondExpected 钉住段数语义：expected 只是登记时
+// 的续录会话数（信息量），不是入队门槛。同一会话内 ErrDiscard 原地重录/开片失败
+// 重试会留下额外已定稿行（都在本窗口、经目录/编码/存储守卫），必须一并合并；
+// 反过来，一帧未收到的会话与被 minduration 丢弃的碎片不留下行，严格相等会让整场
+// 永远无法满足。
+//
+// 把判据改回 len(segs) != expected 即变红。显式分片链由触发层
+// （trackPendingMerge 的 Fragment>0 守卫）排除，不靠这里拦。
+func TestMergeQueueAcceptsSegmentsBeyondExpected(t *testing.T) {
 	threeSegs := func() []m7s.RecordStream {
 		segs := mergeableTestSegments()
 		return append(segs, m7s.RecordStream{
@@ -452,26 +460,74 @@ func TestMergeQueueSkipsSegmentsExceedingExpected(t *testing.T) {
 	}
 	now := time.Now()
 
-	t.Run("exceeds expected", func(t *testing.T) {
+	t.Run("more settled segments than expected", func(t *testing.T) {
 		h := newMergeQueueHarness()
 		h.collectReturns(threeSegs())
-		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: now, expected: 2})
-		if len(h.enqueued) != 0 {
-			t.Fatalf("enqueued = %d, want 0 (fragment chain must not be merged)", len(h.enqueued))
+		if accepted, _ := h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: now, expected: 2}); !accepted {
+			t.Fatal("extra settled segments from the same intent must be merged")
 		}
-		if _, ok := h.queue.inflight.Load("cam/a"); ok {
-			t.Fatal("inflight slot leaked by the expected guard")
+		if len(h.enqueued) != 1 {
+			t.Fatalf("enqueued = %d, want 1", len(h.enqueued))
 		}
 	})
 
-	t.Run("unknown expected is not guarded", func(t *testing.T) {
+	t.Run("fewer settled segments than expected", func(t *testing.T) {
+		// 3 个会话只留下 2 行（第三个会话一帧未收到）：没有未定稿行时直接合并，
+		// 不再空等到 deadline。
+		h := newMergeQueueHarness()
+		h.collectReturns(mergeableTestSegments())
+		if accepted, _ := h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: now, expected: 3}); !accepted {
+			t.Fatal("settled segments must be merged even if the intent counted a session that left no row")
+		}
+	})
+
+	t.Run("unknown expected still accepted", func(t *testing.T) {
 		h := newMergeQueueHarness()
 		h.collectReturns(threeSegs())
-		h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: now})
+		if accepted, _ := h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: now}); !accepted {
+			t.Fatal("expected=0 (unknown) must not block a settled segment set")
+		}
 		if len(h.enqueued) != 1 {
 			t.Fatalf("enqueued = %d, want 1 when expected is unknown", len(h.enqueued))
 		}
 	})
+}
+
+// TestMergeQueueWaitsForUnsettledSegments 钉住收尾判据：窗口内还有 end_time 为空的
+// 行（最后一段仍在上传/trailer 重写）时不得入队——现在合并会漏掉它，它随后定稿
+// 成独立文件且永远不再参与本场合并。必须按暂时性拒绝、保留待合并条目。
+//
+// 去掉 Enqueue 里的 unsettled 检查 → 本用例变红（提前入队）。
+func TestMergeQueueWaitsForUnsettledSegments(t *testing.T) {
+	h := newMergeQueueHarness()
+	h.collectReturns(mergeableTestSegments())
+	calls := 0
+	h.queue.unsettled = func(*gorm.DB, string, time.Time, time.Time) (int64, error) {
+		calls++
+		return 1, nil
+	}
+	accepted, retryable := h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now(), expected: 2})
+	if accepted {
+		t.Fatal("must not enqueue while the last segment is still settling")
+	}
+	if !retryable {
+		t.Fatal("unsettled segment is a temporary condition")
+	}
+	if calls != 1 {
+		t.Fatalf("unsettled checks = %d, want 1", calls)
+	}
+	if len(h.enqueued) != 0 {
+		t.Fatalf("enqueued = %d, want 0", len(h.enqueued))
+	}
+	if _, ok := h.queue.inflight.Load("cam/a"); ok {
+		t.Fatal("inflight slot leaked by the unsettled guard")
+	}
+
+	// 定稿后同一请求必须能入队。
+	h.queue.unsettled = func(*gorm.DB, string, time.Time, time.Time) (int64, error) { return 0, nil }
+	if accepted, _ := h.queue.Enqueue(mergeRequest{streamPath: "cam/a", since: time.Now(), expected: 2}); !accepted {
+		t.Fatal("request must be accepted once all segments settled")
+	}
 }
 
 // logCapture 收集 slog 记录，供断言「有 Error 级信号」。
@@ -578,6 +634,59 @@ func TestMergeRequeueIsBounded(t *testing.T) {
 	}
 }
 
+// TestRequeueTemporaryReasonsDoNotConsumeConvergenceBudget 钉住重登记预算分离：
+// 下载失败、流又开始录制、段集合变化属于暂时性条件，不能消耗「首段已替换但
+// DB 未提交」的 3 次收敛预算——否则几次 S3 503 就会让真正需要收敛的场次无
+// 重登记名额。但所有原因共用总次数上限，避免每次重登记刷新 deadline 后条目
+// 永不淘汰。
+//
+// 把 nextRetried 改回无条件 +1 → 第一条断言变红；删掉总次数上限 → 第二条变红。
+func TestRequeueTemporaryReasonsDoNotConsumeConvergenceBudget(t *testing.T) {
+	p := newPendingMergeTestPlugin()
+	first := m7s.RecordStream{FilePath: "cam/a.mp4", StorageType: "fake", Type: mergeRecordType}
+	now := time.Now()
+	task := &SegmentMergeTask{
+		queue:      &SegmentMergeQueue{plugin: p},
+		streamPath: "cam/obj",
+		since:      now.Add(-time.Hour),
+		until:      now.Add(-time.Minute),
+		expected:   2,
+		retried:    maxMergeRequeueAttempts - 1,
+		segments:   []m7s.RecordStream{first},
+	}
+	task.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	task.requeueMerge(mergeRequeueReasonDownloadFailed)
+	e := assertPendingMerge(t, p)
+	if e.retried != maxMergeRequeueAttempts-1 {
+		t.Fatalf("retried = %d, want %d (temporary reason must not consume convergence budget)",
+			e.retried, maxMergeRequeueAttempts-1)
+	}
+	if e.attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", e.attempts)
+	}
+	if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
+		t.Fatal("remove entry")
+	}
+
+	// 总次数上限：暂时性原因也不能无限重登记。
+	task.attempts = maxMergeRequeueTotalAttempts
+	task.retried = 0
+	task.requeueMerge(mergeRequeueReasonDownloadFailed)
+	if n := len(p.pendingMerges.snapshot()); n != 0 {
+		t.Fatalf("pending entries after %d total requeues = %d, want 0", maxMergeRequeueTotalAttempts, n)
+	}
+
+	// 收敛原因仍按自己的 3 次上限独立计数。
+	task.attempts = 0
+	task.retried = 0
+	task.requeueNotCommittedMerge()
+	e = assertPendingMerge(t, p)
+	if e.retried != 1 || e.attempts != 1 {
+		t.Fatalf("entry = %+v, want retried=1 attempts=1", e)
+	}
+}
+
 // TestPendingMergeRequeueBackoff 钉住验收补丁：重登记后的条目在 retryAfter 之前
 // 不被 Tick 处理（保留、不消耗计数、不收集、不入队），到期后才正常入队。
 //
@@ -595,7 +704,7 @@ func TestPendingMergeRequeueBackoff(t *testing.T) {
 		return emptySegments(2), nil
 	}
 	var reqs []mergeRequest
-	enqueue := func(r mergeRequest) bool { reqs = append(reqs, r); return true }
+	enqueue := func(r mergeRequest) (bool, bool) { reqs = append(reqs, r); return true, true }
 
 	// 退避未到：条目保留且计数不变，不产生任何入队。
 	p.tickPendingMerges(now, collect, enqueue)
@@ -659,8 +768,8 @@ func TestAcquireMergeSlotRejectsCanceledContext(t *testing.T) {
 var _ segmentCollector = collectMergeSegments
 
 // TestTrackPendingMergeSkipsFragmentedRecording 钉住第二轮三轴 I1：fragment>0
-// 产生的段是用户显式配置的分片链，不得登记待合并——否则恰好两个分片时会被
-// A2 的「段数严格相等」判据当成续录多段，拼成单文件并删除分片行与对象。
+// 产生的段是用户显式配置的分片链，不得登记待合并——分片链会被拼成单文件并删除
+// 分片行与对象。该守卫是显式排除，不依赖任何段数判据。
 //
 // 删掉 trackPendingMergeUntil 里的 Fragment 守卫 → 本用例第一步变红。
 func TestTrackPendingMergeSkipsFragmentedRecording(t *testing.T) {
@@ -681,9 +790,9 @@ func TestTrackPendingMergeSkipsFragmentedRecording(t *testing.T) {
 	}
 }
 
-// TestTrackPendingMergeSkipsExpectedBeyondLimit 钉住第二轮三轴效率项：期望段数
-// 超过收集上限的条目永远不可能满足严格相等判据，登记它只会 5s 一轮空转到
-// deadline。应直接跳过并告警。
+// TestTrackPendingMergeSkipsExpectedBeyondLimit 钉住第二轮三轴效率项：续录会话数
+// 超过收集/合并上限时本场注定无法合并（Enqueue 会以 too many segments 永久
+// 拒绝），登记它只会 5s 一轮空转到 deadline。应直接跳过并告警。
 func TestTrackPendingMergeSkipsExpectedBeyondLimit(t *testing.T) {
 	p := newPendingMergeTestPlugin()
 	p.RecordConfig.AutoResume.MaxSegments = 2
@@ -764,7 +873,7 @@ func TestTickPendingMergesWaitsForPendingUploads(t *testing.T) {
 	p := newPendingMergeTestPlugin()
 	db := newSegmentMergeTestDB(t)
 	p.DB = db
-	upload := &m7s.UploadTask{StreamPath: "live/a", ObjectKey: "cam/a.mp4", Status: m7s.UploadStatusFailed}
+	upload := &m7s.UploadTask{StreamPath: "live/a", ObjectKey: "cam/a.mp4", Status: m7s.UploadStatusFailed, MaxRetries: 10}
 	if err := db.Create(upload).Error; err != nil {
 		t.Fatalf("create upload task: %v", err)
 	}
@@ -774,9 +883,11 @@ func TestTickPendingMergesWaitsForPendingUploads(t *testing.T) {
 	})
 	var enqueued []mergeRequest
 	collect := func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
-		return emptySegments(2), nil
+		segs := emptySegments(2)
+		segs[0].FilePath, segs[1].FilePath = "cam/a.mp4", "cam/a-2.mp4"
+		return segs, nil
 	}
-	enqueue := func(r mergeRequest) bool { enqueued = append(enqueued, r); return true }
+	enqueue := func(r mergeRequest) (bool, bool) { enqueued = append(enqueued, r); return true, true }
 
 	p.tickPendingMerges(now, collect, enqueue)
 	if len(enqueued) != 0 {
@@ -846,8 +957,10 @@ func TestMergeTaskRequeuesOnDownloadFailure(t *testing.T) {
 		t.Fatalf("pending merge entries = %d, want 1 (download failure must be re-queued)", len(entries))
 	}
 	e := entries[0]
-	if e.streamPath != "cam/obj" || !e.since.Equal(since) || !e.until.Equal(until) || e.expected != 2 || e.retried != 1 {
-		t.Fatalf("re-queued entry = %+v, want the same window and retried=1", e)
+	// 下载失败属于暂时性原因：累加 attempts，不消耗收敛预算 retried。
+	if e.streamPath != "cam/obj" || !e.since.Equal(since) || !e.until.Equal(until) || e.expected != 2 ||
+		e.retried != 0 || e.attempts != 1 {
+		t.Fatalf("re-queued entry = %+v, want the same window with retried=0 attempts=1", e)
 	}
 }
 

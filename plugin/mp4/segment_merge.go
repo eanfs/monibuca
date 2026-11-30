@@ -26,7 +26,7 @@ import (
 //   - since 取本次录制启动前捕获的 cutoff（auto_resume.go），恒早于本场首段；
 //   - collectMergeSegments 要求 end_time > since：上一场会话的段必然在 cutoff
 //     之前结束，无论时钟粒度如何都进不了本场窗口（created_at 可能只到秒级，
-//     仅靠时间窗会把紧邻上一场的段收进来，凑满「严格相等」后误删其行与对象）。
+//     仅靠时间窗会把紧邻上一场的段收进来，混进本场合并集并被删除）。
 //
 // 因此这里的 2s 只吸收时间列粒度，不再承担「跨会话隔离」职责；不要放宽。
 const segmentLookbackSlack = 2 * time.Second
@@ -106,8 +106,8 @@ func collectMergeSegments(db *gorm.DB, streamPath string, since, until time.Time
 	)
 	// 会话归属守卫（结构性，抗时间列粒度）：本场所有段都在 since 之后结束，
 	// 上一场会话的段必然在 since 之前结束。只有 created_at 窗口时，秒级精度
-	// 列会让紧邻上一场的段（以及回看容差窗口内的段）混进来，凑满严格相等后
-	// 以旧段为首段合并、删除新会话的行与对象。
+	// 列会让紧邻上一场的段（以及回看容差窗口内的段）混进来，以旧段为首段合并
+	// 并删除新会话的行与对象。
 	if !since.IsZero() {
 		query = query.Where("end_time > ?", since)
 	}
@@ -120,6 +120,32 @@ func collectMergeSegments(db *gorm.DB, streamPath string, since, until time.Time
 	var segs []m7s.RecordStream
 	err := query.Order("start_time ASC, id ASC").Find(&segs).Error
 	return segs, err
+}
+
+// countUnsettledMergeSegments 返回窗口内尚未定稿（end_time 为空）的段数，
+// 窗口与 collectMergeSegments 完全相同（created_at 回看容差 + until 上界）。
+//
+// 用途：判断这一场的所有段是否都已「落定」。progressive MP4 的行在开片时插入
+// （end_time 为空），要等 trailer 重写 + 对象上传成功后的延迟写库才写入
+// end_time。窗口内还有这样的行，说明最后一段（或补传中的段）尚未收尾：此时
+// 合并会漏掉它，而它随后定稿成一个独立文件，永远不会再参与本场合并。
+//
+// 只看 end_time 是否为空，不要求 end_time > start_time：零时长段（一帧/空段）
+// 已定稿但不可合并，collectMergeSegments 会把它排除；若把它算作未定稿，它会
+// 永远阻塞本场合并。type 过滤与 collect 一致（只关心 progressive MP4）。
+//
+// 返回计数与错误；db 与窗口都由调用方给出，不在此处兜底。
+func countUnsettledMergeSegments(db *gorm.DB, streamPath string, since, until time.Time) (int64, error) {
+	var n int64
+	query := db.Model(&m7s.RecordStream{}).Where(
+		"stream_path = ? AND type = ? AND created_at >= ? AND end_time IS NULL",
+		streamPath, mergeRecordType, since.Add(-segmentLookbackSlack),
+	)
+	if !until.IsZero() {
+		query = query.Where("created_at <= ?", until)
+	}
+	err := query.Count(&n).Error
+	return n, err
 }
 
 // normalizeMergeFilePath 把段路径规范化为去重用的键。DB 里可能同时存在
@@ -564,10 +590,10 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 
 	var duration time.Duration
 	if useLocal {
-		duration, err = t.produceLocal(ctx, cfg, segs, inputs, localBase, localRel, totalSize)
+		duration, err = t.produceLocal(ctx, cfg, segs, inputs, localBase, localRel, totalSize, sizes[0])
 	} else {
 		var finalized bool
-		duration, finalized, err = t.produceObject(ctx, cfg, segs, storages, tempDir, totalSize)
+		duration, finalized, err = t.produceObject(ctx, cfg, segs, storages, tempDir, totalSize, sizes[0])
 		if err != nil && finalized {
 			keepTemp = true
 			// FinalizeFromTemp 已成功、Close 失败：对象可能已在服务端替换完成
@@ -841,7 +867,7 @@ func (t *SegmentMergeTask) measureSegment(ctx context.Context, seg m7s.RecordStr
 // 校验与使用之间路径上的符号链接可能被替换（TOCTOU），用字符串重新拼接后再
 // os.Rename 会让替换落到存储根之外。临时文件是本任务新建的，创建可用字符串
 // 路径；chmod/rename/删除都必须在 root 内完成。
-func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, inputs []string, base, rel string, totalSize int64) (time.Duration, error) {
+func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, inputs []string, base, rel string, totalSize, expectedFirstSize int64) (time.Duration, error) {
 	root, err := os.OpenRoot(base)
 	if err != nil {
 		return 0, mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 打开存储根失败: %w", err))
@@ -880,6 +906,24 @@ func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, 
 	if err := root.Chmod(tmpRel, 0o644); err != nil {
 		return 0, mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 设置合并产物权限失败: %w", err))
 	}
+	// 替换前最后一刻复核归属（C1）：ffmpeg 期间该流可能已重新开始录制，同 fileName
+	// 会复用同一路径；首段也可能被录制方重写（trailer/O_TRUNC）。此时 rename 会
+	// 覆盖新会话正在写的文件，录制方持有的 inode 被 unlink，新会话数据在 Close
+	// 时丢失。未替换任何内容，按可重登记错误返回（fail() 会清掉标记）。
+	//
+	// 这里复用已打开的同一个 root 句柄，校验点与使用点一致，不做字符串重拼接。
+	if t.queue != nil && t.queue.plugin != nil && t.queue.plugin.hasActiveRecording(t.streamPath) {
+		return 0, mergeStage(mergeStageDownload,
+			fmt.Errorf("segment merge: stream is recording again, refusing to replace the first segment"))
+	}
+	if info, statErr := root.Stat(rel); statErr != nil {
+		return 0, mergeStage(mergeStageDownload,
+			fmt.Errorf("segment merge: re-stat first segment %q: %w", segs[0].FilePath, statErr))
+	} else if info.Size() != expectedFirstSize {
+		return 0, mergeStage(mergeStageDownload,
+			fmt.Errorf("segment merge: first segment changed while merging (size %d != %d), refusing to replace",
+				info.Size(), expectedFirstSize))
+	}
 	if err := root.Rename(tmpRel, rel); err != nil {
 		return 0, mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 替换首段文件失败: %w", err))
 	}
@@ -892,7 +936,7 @@ func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, 
 //
 // 返回值 finalized 表示 FinalizeFromTemp 是否已成功（merged 所有权是否已移交
 // 存储后端）；调用方据此决定上传失败时是否保留临时目录。
-func (t *SegmentMergeTask) produceObject(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, tempDir string, totalSize int64) (time.Duration, bool, error) {
+func (t *SegmentMergeTask) produceObject(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, tempDir string, totalSize, expectedFirstSize int64) (time.Duration, bool, error) {
 	merged := filepath.Join(tempDir, "merged.mp4")
 	inputs := make([]string, len(segs))
 	for i, seg := range segs {
@@ -917,11 +961,59 @@ func (t *SegmentMergeTask) produceObject(ctx context.Context, cfg mergeSettings,
 	if err != nil {
 		return 0, false, err
 	}
+	// 上传覆盖前最后一刻复核归属（C1）：见 produceLocal 的同类检查。上传本会
+	// 覆盖同一 object key，新会话 finalize 后再覆盖一次会导致合并内容丢失。
+	if err := t.firstSegmentStillOwned(ctx, segs[0], storages[0], expectedFirstSize); err != nil {
+		return 0, false, mergeStage(mergeStageDownload, err)
+	}
 	finalized, err := uploadMergedFile(ctx, storages[0], segs[0].FilePath, merged)
 	if err != nil {
 		return 0, finalized, mergeStage(mergeStageProduce, err)
 	}
 	return duration, finalized, nil
+}
+
+// firstSegmentStillOwned 在替换首段（本地 rename / 对象上传）之前做最后一次
+// 归属校验：合并窗口是分钟级，起点检查通过后该流仍可能重新开始录制（同一
+// fileName 会复用同一路径），或录制方已重写首段。两种情况下替换都会毁掉新
+// 会话的数据。
+//
+// 检查项：① 该流当前没有活跃录制；② 首段大小与本次采集时一致（新录制
+// O_TRUNC、trailer 重写都会改变大小）。plugin 为空（单测直接构造）时跳过
+// ①，仍然执行 ②。
+func (t *SegmentMergeTask) firstSegmentStillOwned(ctx context.Context, first m7s.RecordStream, st storage.Storage, expectedSize int64) error {
+	if t.queue != nil && t.queue.plugin != nil && t.queue.plugin.hasActiveRecording(t.streamPath) {
+		return fmt.Errorf("segment merge: stream is recording again, refusing to replace the first segment")
+	}
+	if st == nil {
+		return fmt.Errorf("segment merge: storage for first segment is not resolved")
+	}
+	var size int64
+	if local, ok := st.(*storage.LocalStorage); ok {
+		root, rel, err := openLocalRoot(local, first.FilePath, first.StorageLevel)
+		if err != nil {
+			return fmt.Errorf("segment merge: re-stat first segment %q: %w", first.FilePath, err)
+		}
+		info, statErr := root.Stat(rel)
+		closeErr := root.Close()
+		if statErr != nil {
+			return fmt.Errorf("segment merge: re-stat first segment %q: %w", first.FilePath, statErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("segment merge: close storage root: %w", closeErr)
+		}
+		size = info.Size()
+	} else {
+		var err error
+		size, err = st.GetSize(ctx, first.FilePath)
+		if err != nil {
+			return fmt.Errorf("segment merge: re-stat first segment %q: %w", first.FilePath, err)
+		}
+	}
+	if size != expectedSize {
+		return fmt.Errorf("segment merge: first segment changed while merging (size %d != %d), refusing to replace", size, expectedSize)
+	}
+	return nil
 }
 
 // checkMergeDiskSpace 按段总大小与安全系数检查目标目录可用空间。

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -515,6 +516,92 @@ func TestMergeAndReplaceUploadFailureLeavesOriginals(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Dir(finalizedPath)); statErr != nil {
 		t.Fatalf("temp dir must be kept after upload failure (backend may retain the artifact): %v", statErr)
+	}
+}
+
+// TestMergeAndReplaceRefusesWhenFirstSegmentChanged 钉住 C1 的提交点复核：
+// 合并窗口是分钟级，起点检查通过后该流仍可能重新开始录制（同 fileName 复用
+// 同一路径），或录制方重写了首段。上传覆盖首段前必须重新核对首段大小，不一致
+// 就放弃——否则合并产物会覆盖新会话的对象。
+//
+// 去掉 produceObject 里的 firstSegmentStillOwned 检查 → 本用例变红（发生上传）。
+func TestMergeAndReplaceRefusesWhenFirstSegmentChanged(t *testing.T) {
+	backend := &fakeMergeBackend{sizes: map[string]int64{"cam/a.mp4": 1, "cam/b.mp4": 1}}
+	task, db, _ := newObjectMergeTask(t, backend, nil, false)
+	task.queue.runner = mergeRunnerFunc(func(ctx context.Context, inputs []string, output string) error {
+		// 拼接期间新录制重写首段（O_TRUNC / trailer）：大小变化。
+		backend.mu.Lock()
+		backend.sizes["cam/a.mp4"] = 999
+		backend.mu.Unlock()
+		return os.WriteFile(output, []byte("merged"), 0o644)
+	})
+	const streamPath = "cam/obj"
+	segs := insertMergeRecords(t, db, streamPath, "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+
+	err := task.mergeAndReplace(context.Background(), segs)
+	if err == nil {
+		t.Fatal("expected refusal after first segment changed, got nil")
+	}
+	if stage, ok := mergeStageOf(err); !ok || stage != mergeStageDownload {
+		t.Fatalf("error = %v (stage %q), want download stage so the merge can be re-queued", err, stage)
+	}
+	if exactCallIndex(backend.calls, "create:cam/a.mp4") >= 0 {
+		t.Fatalf("must not upload when the first segment changed: %v", backend.calls)
+	}
+	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; ok {
+		t.Fatal("marker must be removed when the first segment was not replaced")
+	}
+	if visible := visibleMergeRecords(t, db, streamPath); len(visible) != 2 {
+		t.Fatalf("visible records = %d, want 2 (DB untouched)", len(visible))
+	}
+}
+
+// TestMergeLocalRefusesWhenFirstSegmentChanged 钉住本地分支的同一复核：replace
+// 前用同一个 os.Root 句柄重新 Stat 首段，大小变化即放弃，不 rename。
+//
+// 去掉 produceLocal 的 root.Stat 复核 → 本用例变红（首段被合并产物覆盖）。
+func TestMergeLocalRefusesWhenFirstSegmentChanged(t *testing.T) {
+	requireFFmpeg(t)
+	root := t.TempDir()
+	seg1, seg2 := makeTwoSegments(t, root)
+	local, err := storage.NewLocalStorage(map[string]any{"path": root})
+	if err != nil {
+		t.Fatalf("new local storage: %v", err)
+	}
+	runner := mergeRunnerFunc(func(ctx context.Context, inputs []string, output string) error {
+		list := filepath.Join(root, "concat.txt")
+		if err := os.WriteFile(list, []byte("file '"+inputs[0]+"'\nfile '"+inputs[1]+"'\n"), 0o644); err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", output)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return errors.New(err.Error() + ": " + string(out))
+		}
+		// 模拟新录制在拼接期间重写首段。
+		return os.WriteFile(seg1, []byte("new-session-data"), 0o644)
+	})
+
+	db := newSegmentMergeTestDB(t)
+	const streamPath = "cam/local"
+	segs := insertMergeRecords(t, db, streamPath, "local",
+		[]string{filepath.Base(seg1), filepath.Base(seg2)})
+	task := newLocalMergeTask(t, db, local, runner)
+
+	err = task.mergeAndReplace(context.Background(), segs)
+	if err == nil {
+		t.Fatal("expected refusal after first segment changed, got nil")
+	}
+	if got, rerr := os.ReadFile(seg1); rerr != nil || string(got) != "new-session-data" {
+		t.Fatalf("first segment was overwritten by the merge (content=%q err=%v)", got, rerr)
+	}
+	if _, err := os.Stat(markerPathFor(seg1)); !os.IsNotExist(err) {
+		t.Fatalf("merge marker still exists (err = %v), want removed", err)
+	}
+	if _, err := os.Stat(seg2); err != nil {
+		t.Fatalf("second segment must be preserved on refusal: %v", err)
+	}
+	if visible := visibleMergeRecords(t, db, streamPath); len(visible) != 2 {
+		t.Fatalf("visible records = %d, want 2 (DB untouched)", len(visible))
 	}
 }
 

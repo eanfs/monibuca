@@ -253,7 +253,7 @@ func (t *autoResumeTask) Tick(any) {
 	// 队列是每插件实例一个（重启会造新插件、旧队列已 dispose）。字段是
 	// atomic.Pointer：Start 写、本 Tick 读，不依赖注册顺序建立 happens-before。
 	// 队列注册被拒时为 nil，tick 会保留条目到 deadline 再告警。
-	var enqueue func(mergeRequest) bool
+	var enqueue func(mergeRequest) (accepted, retryable bool)
 	if q := t.plugin.mergeQueue.Load(); q != nil {
 		enqueue = q.Enqueue
 	}

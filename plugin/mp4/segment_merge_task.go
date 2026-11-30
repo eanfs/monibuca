@@ -33,10 +33,15 @@ type mergeRequest struct {
 	// 由延迟闭包以 INSERT 补写时 created_at 是补写时刻而非开片时刻，可能晚于
 	// until，使该段被自己的窗口排除（仅此路径）。
 	until time.Time
-	// expected 是本次录制意图应产生的段数（0=未知）。窗口内实际段数不等于它，
-	// 说明收进了不属于本次意图的段（显式 fragment 分片链、上一场会话、同流并发
-	// 的另一路录制）或漏了段；此时合并会拼接并删除用户没打算合并的文件，必须
-	// 严格跳过（宁可不合，不可错合）。
+	// expected 是登记待合并时的续录会话数（0=未知）。它只是**信息量**：既不用于
+	// 判断段归属，也不作为入队门槛。
+	//
+	// 语义漂移说明：expected 按「成功启动的续录会话数」计数，而实际可合并的是
+	// 「已定稿的 record_streams 行数」。开片前就结束（一帧未收到）的会话、被
+	// record.minduration 整段丢弃的碎片都不会留下行，严格相等会让整场永远无法
+	// 满足、settletimeout 后静默放弃。真正的定稿判据是 countUnsettledMergeSegments
+	// （窗口内没有 end_time 为空的行），段归属由 [since, until] 窗口 + 目录/编码/
+	// 存储/级别守卫保证。
 	expected int
 	// baseDir 是本次录制意图的输出目录（conf.FilePath 规范化后）。非空且不是 "."
 	// 时要求所有段都落在该目录下，作为段归属守卫的一部分。0 值表示未指定。
@@ -45,6 +50,10 @@ type mergeRequest struct {
 	// 重登记有上限（maxMergeRequeueAttempts）：标记损坏或 DB 长期故障时，无限重试
 	// 只会每轮重复 Error 并占用合并名额，必须在超限后交给人工处置。
 	retried int
+	// attempts 是本次请求因任何原因重新登记的累计次数，上限
+	// maxMergeRequeueTotalAttempts。暂时性原因不消耗 retried，但总次数有界，
+	// 避免每次重登记刷新 deadline 后条目永不淘汰。
+	attempts int
 }
 
 // maxMergeSegmentCount 是单次合并的硬上限（段数）。异常情况下一次合并可能
@@ -53,6 +62,10 @@ const maxMergeSegmentCount = 64
 
 // segmentCollector 是段收集函数的签名，供生产实现与测试注入共用。
 type segmentCollector func(db *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error)
+
+// segmentUnsettledCounter 统计窗口内尚未定稿（end_time 为空）的段数。
+// 生产实现是 countUnsettledMergeSegments；测试可注入。
+type segmentUnsettledCounter func(db *gorm.DB, streamPath string, since, until time.Time) (int64, error)
 
 // SegmentMergeQueue 是 task.Work 队列。
 //
@@ -79,6 +92,12 @@ type SegmentMergeQueue struct {
 	// until 为零表示无上界；limit 由队列按 segmentLimit() 传入，实现应只取
 	// limit+1 行（0 表示不限）。
 	collect segmentCollector
+
+	// unsettled 可注入未定稿段计数（测试用）；nil 时使用包级
+	// countUnsettledMergeSegments。合并只处理「窗口内所有段都已定稿」的集合：
+	// 还有 end_time 为空的行时，最后一段的 trailer/上传可能仍在进行，现在合并
+	// 会漏掉它并留下一个永远不参与合并的残段。
+	unsettled segmentUnsettledCounter
 
 	// addTask 可注入入队执行点（测试用）；nil 时走 Work.AddTask。
 	// 测试替换它即可同步观测「是否入队」，无需启动事件循环或等待 goroutine。
@@ -111,32 +130,36 @@ type SegmentMergeQueue struct {
 //
 // 失败语义：
 //   - collect 出错：记 Warn、不入队，也不占用去重槽位（下次请求可正常重试）；
+//   - 窗口内仍有未定稿的段（end_time 为空）：Debug 级暂时性拒绝。最后一段的
+//     trailer 重写/上传可能仍在进行，现在合并会漏掉它；
 //   - 段数超过上限：记 Warn 并跳过（防止异常数据拉起几十次下载/超长 ffmpeg）；
-//   - 段数与本次意图的 expected 不一致（多于或少于）：记 Warn 并跳过（多于
-//     说明分片链/上一场会话/同流另一路录制，少于说明最后一段未定稿，都不得
-//     拼接并删除它们）；
 //   - shouldMerge 为假（段不足/存储类型不一致/编码不一致等）：属于正常情况，
 //     Debug 级别，不入队，同样不占用槽位；例外是「所有段两侧编码字段都为空」
 //     这种确定性不可验证，会升 Warn 便于现场发现。
 //   - 同一 streamPath 已在合并中：本次丢弃（同流串行），Warn 级可见；触发层的
 //     待合并条目会保留到下一轮 Tick 重试。
 //
-// 返回值 accepted 表示本次请求是否真的被队列接纳（占用了去重槽位并注册了任务）。
-// 调用方（看护 Tick）据此决定是否删除待合并条目：未接纳时必须保留条目，否则
-// 「collect 瞬时失败」「同流合并竞态」这类可重试的拒绝会让该场合并永久丢失。
-// 此时 Enqueue 均已记录可见日志，下一轮 Tick 会重试，最迟到条目 deadline 放弃。
+// 返回值 (accepted, retryable) 的含义：
+//   - accepted=true：已占用去重槽位并注册任务。
+//   - accepted=false, retryable=true：暂时性拒绝（同流合并竞态、collect 瞬时失败、
+//     段集合正在变化、队列未就绪）。调用方必须保留待合并条目，下一轮 Tick 重试，
+//     最迟到条目 deadline 放弃。
+//   - accepted=false, retryable=false：确定性拒绝（参数非法、无 DB、段数超上限、
+//     存储类型/编码/目录不一致、编码字段全空）。同样的输入下一轮会得到同样的结果，
+//     调用方应立即删除条目并 Warn——否则条目会每 5s 空转 2 次 DB 查询直到进程退出，
+//     还会占满单流 8 条上限，挤掉后续合法的合并机会。
 //
 // 只有真正入队后才持有去重槽位；槽位值是该任务指针，由其 Go 退出的 defer
 // 与 OnDispose 兜底释放（按指针比对归属）。
-func (q *SegmentMergeQueue) Enqueue(req mergeRequest) (accepted bool) {
+func (q *SegmentMergeQueue) Enqueue(req mergeRequest) (accepted, retryable bool) {
 	if req.streamPath == "" {
 		q.Debug("segment merge skipped: empty streamPath")
-		return false
+		return false, false
 	}
 	if req.since.IsZero() {
 		// 零值 since 会让 created_at >= since-2s 退化成查全表（几乎匹配所有历史段）。
 		q.Warn("segment merge skipped: recording start time is zero", "streamPath", req.streamPath)
-		return false
+		return false, false
 	}
 	if _, ok := q.inflight.Load(req.streamPath); ok {
 		// 已知限制（有意保留）：去重键只用 streamPath，不用 streamPath+since 复合键。
@@ -146,7 +169,7 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) (accepted bool) {
 		// 线上默认看不到 Debug，这种情况必须可见，故用 Warn。
 		q.Warn("segment merge dropped: same stream already merging",
 			"streamPath", req.streamPath, "since", req.since)
-		return false
+		return false, true
 	}
 
 	collect, db, ok := q.segmentSource()
@@ -154,29 +177,46 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) (accepted bool) {
 		// 既没有注入的 collect 也没有数据库（gorm 对 nil DB 会 panic）。合并依赖
 		// record_streams，这是配置前提；显式告警而不是静默失败。
 		q.Warn("segment merge skipped: database not configured", "streamPath", req.streamPath)
-		return false
+		return false, false
 	}
 	limit := q.segmentLimit()
 	segs, err := collect(db, req.streamPath, req.since, req.until, limit)
 	if err != nil {
 		q.Warn("segment merge: collect segments failed",
 			"streamPath", req.streamPath, "since", req.since, "until", req.until, "error", err)
-		return false
+		return false, true
 	}
 	// 第二道防线：collect 应只返回 limit+1 行（含注入实现），这里仍按实际
 	// 长度判断，防止自定义 collect 无视 limit 传入超大切片。
 	if len(segs) > limit {
 		q.Warn("segment merge skipped: too many segments",
 			"streamPath", req.streamPath, "segments", len(segs), "limit", limit)
-		return false
+		return false, false
 	}
-	// 段数必须与本次录制意图的期望严格相等（A2）：多出说明窗口里混进了显式
-	// fragment 分片链、上一场会话或同流并发的另一路录制；不足说明最后一段尚未
-	// 定稿。两种情况下合并都会拼接/删除不属于本次意图的内容，宁可跳过。
-	if req.expected > 0 && len(segs) != req.expected {
-		q.Warn("segment merge skipped: segments do not match recording intent — fragment chain, foreign session, or unsettled segment",
+	// 段数只作为信息量（expected 见 mergeRequest 注释）；入队门槛是「窗口内
+	// 没有未定稿的段」：end_time 为空的行对应仍在 trailer 重写/上传中的最后一段，
+	// 现在合并会漏掉它，留下一个永远不参与合并的残段。比此前的「段数严格等于
+	// 续录会话数」更贴近真实数据——一帧未收到的会话、被 minduration 丢弃的碎片
+	// 都不会留下行，严格相等会让整场永远无法满足。
+	unsettled, err := q.unsettledCount(db, req.streamPath, req.since, req.until)
+	if err != nil {
+		q.Warn("segment merge: count unsettled segments failed",
+			"streamPath", req.streamPath, "since", req.since, "until", req.until, "error", err)
+		return false, true
+	}
+	if unsettled > 0 {
+		// 每 5s 一轮都会走到这里（trailer/上传可能持续数分钟），默认级别必须
+		// 安静；段数变化由 Tick 的 Debug 日志记录。
+		q.Debug("segment merge waiting: segments still settling",
+			"streamPath", req.streamPath, "unsettled", unsettled, "expected", req.expected)
+		return false, true
+	}
+	if len(segs) != req.expected && req.expected > 0 {
+		// 不再拦截：多出的段是同一会话内 ErrDiscard 原地重录/开片失败的残留
+		// （均在本窗口内、经目录/编码/存储守卫），缺少的段是没留下行的会话。
+		// 记录实际与期望的差异，便于现场核对；合并集仍由 collect 的窗口决定。
+		q.Info("segment merge: segment count differs from recording intent, merging settled segments",
 			"streamPath", req.streamPath, "segments", len(segs), "expected", req.expected)
-		return false
 	}
 	if !shouldMergeInBaseDir(segs, req.baseDir) {
 		if mergeCodecFieldsUnverifiable(segs) {
@@ -184,11 +224,13 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) (accepted bool) {
 			// 默认日志级别必须可见，不能埋进 Debug。
 			q.Warn("segment merge skipped: audio/video codec fields are all empty, cannot verify consistency",
 				"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir)
-			return false
+			return false, false
 		}
 		q.Debug("segment merge skipped: insufficient or inconsistent segments",
 			"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir)
-		return false
+		// 段不足（最后一段尚未定稿）是暂时性的；存储类型/编码/目录/事件级别
+		// 不一致是确定性的。
+		return false, len(segs) < 2
 	}
 
 	// 先构造任务，再把「任务指针」作为槽位值存进去：释放时必须能比对归属，
@@ -201,6 +243,7 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) (accepted bool) {
 		expected:   req.expected,
 		baseDir:    req.baseDir,
 		retried:    req.retried,
+		attempts:   req.attempts,
 		segments:   segs,
 		done:       make(chan struct{}),
 	}
@@ -208,17 +251,18 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) (accepted bool) {
 	if _, loaded := q.inflight.LoadOrStore(req.streamPath, mergeTask); loaded {
 		q.Warn("segment merge dropped: same stream already merging",
 			"streamPath", req.streamPath, "since", req.since)
-		return false
+		return false, true
 	}
 
 	if !q.add(mergeTask) {
-		return false
+		// 队列未运行/未注册（插件 Start 前或 dispose 后）：暂时性，等下一轮。
+		return false, true
 	}
 	// 只在队列真正接纳后记录，避免队列未运行时同一次请求同时出现「queued」与
 	// 「not registered/rejected」两条矛盾日志。
 	q.Info("segment merge queued",
 		"streamPath", req.streamPath, "segments", len(segs), "since", req.since)
-	return true
+	return true, true
 }
 
 // add 是入队的唯一执行点：生产走 Work.AddTask，测试可替换为同步记录器。
@@ -289,6 +333,20 @@ func (q *SegmentMergeQueue) segmentSource() (collect segmentCollector, db *gorm.
 	return collectMergeSegments, q.plugin.DB, true
 }
 
+// unsettledCount 统计窗口内尚未定稿（end_time 为空）的段数。注入实现（测试）
+// 优先；否则查 record_streams。
+func (q *SegmentMergeQueue) unsettledCount(db *gorm.DB, streamPath string, since, until time.Time) (int64, error) {
+	if q.unsettled != nil {
+		return q.unsettled(db, streamPath, since, until)
+	}
+	if db == nil {
+		// 只有「注入了 collect 但没注入计数」的单测会走到这里：生产路径
+		// （segmentSource ok=true）必然带 DB。按「全部已定稿」处理，不 panic。
+		return 0, nil
+	}
+	return countUnsettledMergeSegments(db, streamPath, since, until)
+}
+
 // release 释放 t 占用的去重槽位。由 SegmentMergeTask.Go 的 defer 与 OnDispose
 // 调用，必须覆盖所有退出路径（包括合并失败与 panic），否则该流永远无法再次入队。
 //
@@ -322,7 +380,10 @@ type SegmentMergeTask struct {
 	baseDir string
 	// retried 是已因「首段已替换但 DB 未提交」重新登记的累计次数，重登记时 +1
 	// 并原样带回，达到 maxMergeRequeueAttempts 后放弃（见 requeueNotCommittedMerge）。
-	retried  int
+	retried int
+	// attempts 是因任何原因重新登记的总次数，重登记时 +1 并原样带回，
+	// 达到 maxMergeRequeueTotalAttempts 后放弃。
+	attempts int
 	segments []m7s.RecordStream
 	// done 在 Go 退出时关闭，供 Dispose 等待。由 Enqueue 建任务时创建；单测直接
 	// 构造的任务可以为 nil（Dispose 直接返回，Go 不 close）。
