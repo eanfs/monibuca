@@ -386,7 +386,7 @@ Run: `go test ./plugin/mp4 -run 'TestAutoResume|TestStopRecord' -count=1`
 
 **Files:**
 - Modify: `plugin/mp4/index.go`（`RecordConfig.AutoResume` 下新增 `Merge`）
-- Modify: `/Users/lrc/Work/xde-installer/roles/monibuca/templates/monibuca-config-v5.yaml.j2`
+- Modify: `xde-installer` 仓库的 `roles/monibuca/templates/monibuca-config-v5.yaml.j2`
 - Modify: `CLAUDE.md`（已知行为）
 
 **Interfaces:**
