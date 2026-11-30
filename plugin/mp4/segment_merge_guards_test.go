@@ -467,7 +467,7 @@ func TestApplyMergeResultHonorsCanceledContext(t *testing.T) {
 	cancel()
 	err := task.applyMergeResult(ctx, mergeSettings{}, segs[0], segs[1:],
 		[]storage.Storage{&fakeDownloadBackend{fakeMergeBackend: backend}},
-		segs[1].EndTime, 8*time.Second)
+		segs[1].EndTime, 8*time.Second, "")
 	if err == nil {
 		t.Fatal("applyMergeResult must fail with a canceled context")
 	}

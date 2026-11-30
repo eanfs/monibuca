@@ -45,7 +45,40 @@ func (t *tailBuffer) String() string { return string(t.buf) }
 // 纯执行层：不负责段收集、下载与上传。
 type ffmpegRunner struct{ path string }
 
-// run 把 inputs 按顺序 concat copy 到 output。
+// mp4AudioCodecSupported 报告 MP4/QuickTime 容器能否承载该音频编码。
+// 现场大量大华/海康摄像头使用 G.711（pcm_alaw / pcm_mulaw）：monibuca 自己的
+// mp4 封装可以写出，但 ffmpeg 的 mp4 muxer 拒绝（Could not find tag for codec
+// pcm_alaw ... codec not currently supported in container），合并时直接 -c copy
+// 必然失败。白名单之外的一律转码成 AAC。
+func mp4AudioCodecSupported(codec string) bool {
+	switch codec {
+	case "aac", "mp3", "ac3", "eac3", "alac":
+		return true
+	default:
+		return false
+	}
+}
+
+// probeFirstAudioCodec 读取文件首个音频流的编码名；无音轨时返回空串。
+// 探测失败（ffprobe 缺失、输入损坏）由调用方决定降级策略。
+func probeFirstAudioCodec(ctx context.Context, ffmpegPath, file string) (string, error) {
+	cmd := exec.CommandContext(ctx, ffprobePath(ffmpegPath),
+		"-v", "error", "-select_streams", "a:0",
+		"-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", file)
+	out, err := cmd.Output()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		return "", fmt.Errorf("ffprobe audio codec: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// run 把 inputs 按顺序 concat 到 output。
+//
+// 视频始终 stream copy；音频按容器兼容性决定：MP4 能承载就 copy，不能（典型是
+// G.711 pcm_alaw/pcm_mulaw）就转成 AAC。探测失败时退回全量 copy，保持旧行为。
 //
 // list 文件写在 output 同目录下的临时文件，便于清理与排障；每个输入路径按
 // concat demuxer 语法用单引号包裹，并把路径内的单引号按该语法转义。
@@ -88,11 +121,19 @@ func (r ffmpegRunner) run(ctx context.Context, inputs []string, output string) e
 	if path == "" {
 		path = "ffmpeg"
 	}
-	cmd := exec.CommandContext(ctx, path,
+	args := []string{
 		"-v", "error", "-y",
 		"-f", "concat", "-safe", "0", "-i", listPath,
-		"-c", "copy", "-movflags", "+faststart", output,
-	)
+	}
+	// 编码参数一致性已由调用方逐段校验，这里只需决定音频如何落到 MP4。
+	if codec, probeErr := probeFirstAudioCodec(ctx, path, inputs[0]); probeErr == nil &&
+		codec != "" && !mp4AudioCodecSupported(codec) {
+		args = append(args, "-c:v", "copy", "-c:a", "aac", "-b:a", "64k")
+	} else {
+		args = append(args, "-c", "copy")
+	}
+	args = append(args, "-movflags", "+faststart", output)
+	cmd := exec.CommandContext(ctx, path, args...)
 	var stderr tailBuffer
 	stderr.n = 512
 	cmd.Stderr = &stderr
