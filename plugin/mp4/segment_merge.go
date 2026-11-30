@@ -300,6 +300,10 @@ type segmentMergeMarker struct {
 	OriginalSize     int64                `json:"original_size"`
 	Segments         []mergeMarkerSegment `json:"segments"`
 	ExpectedDuration float64              `json:"expected_duration"`
+	// AudioCodec 是合并产物的音频编码（仅在发生了转码时写入，如 G.711 →
+	// AAC）。收敛路径据此修正 record_streams.audio_codec；旧标记无此字段时
+	// 保持原值。
+	AudioCodec string `json:"audio_codec,omitempty"`
 }
 
 // markerCoversFirstSegment 报告标记是否覆盖当前集合的首段。旧格式标记（无段身份）
@@ -528,6 +532,11 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 	}
 	totalSize := sumSizes(sizes)
 
+	// 合并产物的音频编码可能改变：ffmpeg 的 MP4 muxer 不能承载 G.711
+	// （pcm_alaw/pcm_mulaw），runMerger 会把这类音频转成 AAC。实际编码由
+	// produce 路径返回（对象存储下首段此刻还没下载到本地，无法提前探测），
+	// 拿到后再写入 DB 与合并标记。
+	var mergedAudioCodec string
 	// 编码参数校验：ffprobe 可用时逐段比对实际容器参数；不可用时降级为
 	// shouldMerge 已做过的编码字段比对（Debug 说明退化）。
 	if useLocal {
@@ -583,6 +592,7 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		OriginalSize:     sizes[0],
 		Segments:         markerSegments(segs),
 		ExpectedDuration: expectedMergedDuration(segs).Seconds(),
+		AudioCodec:       mergedAudioCodec,
 	}
 	if err := t.writeMergeMarker(ctx, storages[0], first, markerData); err != nil {
 		return fail(fmt.Errorf("segment merge: 写合并标记失败: %w", mergeStage(mergeStageProduce, err)))
@@ -590,10 +600,10 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 
 	var duration time.Duration
 	if useLocal {
-		duration, err = t.produceLocal(ctx, cfg, segs, inputs, localBase, localRel, totalSize, sizes[0])
+		duration, mergedAudioCodec, err = t.produceLocal(ctx, cfg, segs, inputs, localBase, localRel, totalSize, sizes[0])
 	} else {
 		var finalized bool
-		duration, finalized, err = t.produceObject(ctx, cfg, segs, storages, tempDir, totalSize, sizes[0])
+		duration, finalized, mergedAudioCodec, err = t.produceObject(ctx, cfg, segs, storages, tempDir, totalSize, sizes[0])
 		if err != nil && finalized {
 			keepTemp = true
 			// FinalizeFromTemp 已成功、Close 失败：对象可能已在服务端替换完成
@@ -613,7 +623,18 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 	}
 	firstReplaced = true
 
-	if err := t.applyMergeResult(ctx, cfg, segs[0], segs[1:], storages[1:], segs[len(segs)-1].EndTime, duration); err != nil {
+	// 标记先于 produce 写入（崩溃收敛需要它），而音频编码要等 produce 阶段
+	// 探测到本地副本才能确定，这里补写。失败只告警：首段已被替换，不能让
+	// 标记问题把已生效的合并变成失败。
+	if mergedAudioCodec != "" && markerData.AudioCodec != mergedAudioCodec {
+		markerData.AudioCodec = mergedAudioCodec
+		if mErr := t.writeMergeMarker(ctx, storages[0], first, markerData); mErr != nil {
+			t.Warn("segment merge: update merge marker audio codec failed",
+				"streamPath", t.streamPath, "error", mErr)
+		}
+	}
+
+	if err := t.applyMergeResult(ctx, cfg, segs[0], segs[1:], storages[1:], segs[len(segs)-1].EndTime, duration, mergedAudioCodec); err != nil {
 		// 首段已替换、DB 未提交：保留标记，下次合并据此收敛；该错误可安全重登记。
 		// 用 %w 保留阶段标注（C1 告警需要识别 commit）。
 		return fmt.Errorf("%w: %w", errMergeNotCommitted, mergeStage(mergeStageCommit, err))
@@ -673,7 +694,7 @@ func (t *SegmentMergeTask) convergeMerge(ctx context.Context, cfg mergeSettings,
 		"streamPath", t.streamPath, "markerOriginalSize", marker.OriginalSize,
 		"currentSize", currentSize, "matchedSegments", len(toDelete),
 		"untouchedSegments", len(segs)-1-len(toDelete))
-	if err := t.applyMergeResult(ctx, cfg, segs[0], toDelete, deleteStorages, last.EndTime, duration); err != nil {
+	if err := t.applyMergeResult(ctx, cfg, segs[0], toDelete, deleteStorages, last.EndTime, duration, marker.AudioCodec); err != nil {
 		// 保留标记：DB 仍是陈旧状态，下次合并继续收敛（同样可安全重登记）。
 		return fmt.Errorf("%w: %w", errMergeNotCommitted, mergeStage(mergeStageCommit, err))
 	}
@@ -867,21 +888,21 @@ func (t *SegmentMergeTask) measureSegment(ctx context.Context, seg m7s.RecordStr
 // 校验与使用之间路径上的符号链接可能被替换（TOCTOU），用字符串重新拼接后再
 // os.Rename 会让替换落到存储根之外。临时文件是本任务新建的，创建可用字符串
 // 路径；chmod/rename/删除都必须在 root 内完成。
-func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, inputs []string, base, rel string, totalSize, expectedFirstSize int64) (time.Duration, error) {
+func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, inputs []string, base, rel string, totalSize, expectedFirstSize int64) (time.Duration, string, error) {
 	root, err := os.OpenRoot(base)
 	if err != nil {
-		return 0, mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 打开存储根失败: %w", err))
+		return 0, "", mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 打开存储根失败: %w", err))
 	}
 	defer root.Close()
 
 	merged, err := createMergeTempFile(filepath.Join(base, filepath.Dir(rel)))
 	if err != nil {
-		return 0, mergeStage(mergeStageProduce, err)
+		return 0, "", mergeStage(mergeStageProduce, err)
 	}
 	tmpRel, err := filepath.Rel(base, merged)
 	if err != nil || tmpRel == ".." || strings.HasPrefix(tmpRel, ".."+string(filepath.Separator)) {
 		_ = os.Remove(merged)
-		return 0, fmt.Errorf("segment merge: 合并临时文件不在存储根内: %q", merged)
+		return 0, "", fmt.Errorf("segment merge: 合并临时文件不在存储根内: %q", merged)
 	}
 	// 未成功 rename 前临时产物都归本任务，必须删除；rename 成功后路径已不存在。
 	replaced := false
@@ -893,18 +914,19 @@ func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, 
 		}
 	}()
 
-	if err := t.runMerger(ctx, cfg, inputs, merged); err != nil {
-		return 0, err
+	audioCodec, err := t.runMerger(ctx, cfg, inputs, merged)
+	if err != nil {
+		return 0, "", err
 	}
 	duration, err := t.validatedMergedDuration(ctx, cfg, merged, segs, totalSize)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	// CreateTemp 建的文件是 0600；恢复录制文件的常规权限，避免共享目录/外部工具读不到。
 	// Root.Chmod 在 Unix 上对「目标被换成符号链接」有竞态，但 tmpRel 是本任务刚创建
 	// 的文件，接受该残差；Rename 的目标必须走 root。
 	if err := root.Chmod(tmpRel, 0o644); err != nil {
-		return 0, mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 设置合并产物权限失败: %w", err))
+		return 0, "", mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 设置合并产物权限失败: %w", err))
 	}
 	// 替换前最后一刻复核归属（C1）：ffmpeg 期间该流可能已重新开始录制，同 fileName
 	// 会复用同一路径；首段也可能被录制方重写（trailer/O_TRUNC）。此时 rename 会
@@ -913,22 +935,22 @@ func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, 
 	//
 	// 这里复用已打开的同一个 root 句柄，校验点与使用点一致，不做字符串重拼接。
 	if t.queue != nil && t.queue.plugin != nil && t.queue.plugin.hasActiveRecording(t.streamPath) {
-		return 0, mergeStage(mergeStageDownload,
+		return 0, "", mergeStage(mergeStageDownload,
 			fmt.Errorf("segment merge: stream is recording again, refusing to replace the first segment"))
 	}
 	if info, statErr := root.Stat(rel); statErr != nil {
-		return 0, mergeStage(mergeStageDownload,
+		return 0, "", mergeStage(mergeStageDownload,
 			fmt.Errorf("segment merge: re-stat first segment %q: %w", segs[0].FilePath, statErr))
 	} else if info.Size() != expectedFirstSize {
-		return 0, mergeStage(mergeStageDownload,
+		return 0, "", mergeStage(mergeStageDownload,
 			fmt.Errorf("segment merge: first segment changed while merging (size %d != %d), refusing to replace",
 				info.Size(), expectedFirstSize))
 	}
 	if err := root.Rename(tmpRel, rel); err != nil {
-		return 0, mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 替换首段文件失败: %w", err))
+		return 0, "", mergeStage(mergeStageProduce, fmt.Errorf("segment merge: 替换首段文件失败: %w", err))
 	}
 	replaced = true
-	return duration, nil
+	return duration, audioCodec, nil
 }
 
 // produceObject 在对象存储上生成合并产物并上传覆盖首段：逐段下载到本次任务
@@ -936,13 +958,13 @@ func (t *SegmentMergeTask) produceLocal(ctx context.Context, cfg mergeSettings, 
 //
 // 返回值 finalized 表示 FinalizeFromTemp 是否已成功（merged 所有权是否已移交
 // 存储后端）；调用方据此决定上传失败时是否保留临时目录。
-func (t *SegmentMergeTask) produceObject(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, tempDir string, totalSize, expectedFirstSize int64) (time.Duration, bool, error) {
+func (t *SegmentMergeTask) produceObject(ctx context.Context, cfg mergeSettings, segs []m7s.RecordStream, storages []storage.Storage, tempDir string, totalSize, expectedFirstSize int64) (time.Duration, bool, string, error) {
 	merged := filepath.Join(tempDir, "merged.mp4")
 	inputs := make([]string, len(segs))
 	for i, seg := range segs {
 		dst := filepath.Join(tempDir, fmt.Sprintf("seg-%d.mp4", i))
 		if err := storages[i].(storage.Downloader).DownloadTo(ctx, seg.FilePath, dst); err != nil {
-			return 0, false, mergeStage(mergeStageDownload,
+			return 0, false, "", mergeStage(mergeStageDownload,
 				fmt.Errorf("segment merge: 下载段 %q 失败: %w", seg.FilePath, err))
 		}
 		inputs[i] = dst
@@ -951,26 +973,27 @@ func (t *SegmentMergeTask) produceObject(ctx context.Context, cfg mergeSettings,
 	// 下载副本已在本地：先用 ffprobe 逐段比对实际容器参数，不一致则不拼接、
 	// 不上传（原对象与 DB 全部保持原样）。
 	if err := t.verifyMergeCodecParams(ctx, cfg, inputs); err != nil {
-		return 0, false, err
+		return 0, false, "", err
 	}
 
-	if err := t.runMerger(ctx, cfg, inputs, merged); err != nil {
-		return 0, false, err
+	audioCodec, err := t.runMerger(ctx, cfg, inputs, merged)
+	if err != nil {
+		return 0, false, "", err
 	}
 	duration, err := t.validatedMergedDuration(ctx, cfg, merged, segs, totalSize)
 	if err != nil {
-		return 0, false, err
+		return 0, false, "", err
 	}
 	// 上传覆盖前最后一刻复核归属（C1）：见 produceLocal 的同类检查。上传本会
 	// 覆盖同一 object key，新会话 finalize 后再覆盖一次会导致合并内容丢失。
 	if err := t.firstSegmentStillOwned(ctx, segs[0], storages[0], expectedFirstSize); err != nil {
-		return 0, false, mergeStage(mergeStageDownload, err)
+		return 0, false, "", mergeStage(mergeStageDownload, err)
 	}
 	finalized, err := uploadMergedFile(ctx, storages[0], segs[0].FilePath, merged)
 	if err != nil {
-		return 0, finalized, mergeStage(mergeStageProduce, err)
+		return 0, finalized, "", mergeStage(mergeStageProduce, err)
 	}
-	return duration, finalized, nil
+	return duration, finalized, audioCodec, nil
 }
 
 // firstSegmentStillOwned 在替换首段（本地 rename / 对象上传）之前做最后一次
@@ -1061,15 +1084,26 @@ func createMergeTempFile(dir string) (string, error) {
 
 // runMerger 选择执行器：注入的 runner 优先；生产用 ffmpegRunner（FFmpegPath 为空时
 // 回退到 PATH 里的 ffmpeg）。
-func (t *SegmentMergeTask) runMerger(ctx context.Context, cfg mergeSettings, inputs []string, output string) error {
+// 返回合并产物的音频编码：仅当首段音频不是 MP4 兼容编码（如 G.711）时非空
+// （值为转码后的 aac），供调用方更新 record_streams.audio_codec。
+func (t *SegmentMergeTask) runMerger(ctx context.Context, cfg mergeSettings, inputs []string, output string) (string, error) {
+	audioCodec := ""
+	if len(inputs) > 0 {
+		if codec, probeErr := probeFirstAudioCodec(ctx, cfg.FFmpegPath, inputs[0]); probeErr != nil {
+			t.Debug("segment merge: audio codec probe failed, keeping recorded codec",
+				"streamPath", t.streamPath, "error", probeErr)
+		} else if codec != "" && !mp4AudioCodecSupported(codec) {
+			audioCodec = "aac"
+		}
+	}
 	var runner mergeRunner = ffmpegRunner{path: cfg.FFmpegPath}
 	if t.queue != nil && t.queue.runner != nil {
 		runner = t.queue.runner
 	}
 	if err := runner.run(ctx, inputs, output); err != nil {
-		return fmt.Errorf("segment merge: ffmpeg 合并失败: %w", err)
+		return "", fmt.Errorf("segment merge: ffmpeg 合并失败: %w", err)
 	}
-	return nil
+	return audioCodec, nil
 }
 
 // expectedMergedDuration 是各段自身时长之和（不含断流空洞）。用于校验合并产物：
@@ -1126,7 +1160,7 @@ func (t *SegmentMergeTask) validatedMergedDuration(ctx context.Context, cfg merg
 // 因此当前集合里标记之外的新段既不会被软删，也不会被删对象。
 // 顺序不可颠倒：DB 失败时对象仍在（只是多占空间）；反过来会让行指向已删除的文件。
 // 删除对象失败只告警不失败——合并结果已生效，残留对象不影响正确性。
-func (t *SegmentMergeTask) applyMergeResult(ctx context.Context, cfg mergeSettings, first m7s.RecordStream, toDelete []m7s.RecordStream, storages []storage.Storage, endTime time.Time, duration time.Duration) error {
+func (t *SegmentMergeTask) applyMergeResult(ctx context.Context, cfg mergeSettings, first m7s.RecordStream, toDelete []m7s.RecordStream, storages []storage.Storage, endTime time.Time, duration time.Duration, audioCodec string) error {
 	ids := make([]uint, 0, len(toDelete))
 	for _, seg := range toDelete {
 		ids = append(ids, seg.ID)
@@ -1146,10 +1180,16 @@ func (t *SegmentMergeTask) applyMergeResult(ctx context.Context, cfg mergeSettin
 				"streamPath", t.streamPath, "id", first.ID, "filePath", first.FilePath)
 			return fmt.Errorf("first segment row %d is no longer writable", first.ID)
 		}
-		if err := tx.Model(&m7s.RecordStream{}).Where("id = ?", first.ID).Updates(map[string]any{
+		updates := map[string]any{
 			"end_time": endTime,
 			"duration": durationMillis(duration),
-		}).Error; err != nil {
+		}
+		// 音频被转码（G.711 → AAC）时元数据必须跟着变，否则 API 列表仍报旧
+		// 编码，播放端会按错误的 codec 选择解码器。
+		if audioCodec != "" && audioCodec != first.AudioCodec {
+			updates["audio_codec"] = audioCodec
+		}
+		if err := tx.Model(&m7s.RecordStream{}).Where("id = ?", first.ID).Updates(updates).Error; err != nil {
 			return fmt.Errorf("update first segment: %w", err)
 		}
 		if len(ids) > 0 {
