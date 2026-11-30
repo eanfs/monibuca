@@ -63,14 +63,20 @@ type (
 		segmentSeq int
 	}
 	RecordStream struct {
-		ID           uint      `gorm:"primarykey"`
-		StartTime    time.Time `gorm:"default:NULL"`
-		EndTime      time.Time `gorm:"default:NULL"`
-		Duration     uint32    `gorm:"comment:录像时长;default:0"`
-		FileName     string    `json:"fileName" desc:"文件名" gorm:"type:varchar(255);comment:文件名"`
-		Type         string    `json:"type" desc:"录像文件类型" gorm:"type:varchar(255);comment:录像文件类型,flv,mp4,raw,fmp4,hls"`
-		FilePath     string
-		StreamPath   string
+		ID        uint      `gorm:"primarykey"`
+		StartTime time.Time `gorm:"default:NULL"`
+		EndTime   time.Time `gorm:"default:NULL"`
+		Duration  uint32    `gorm:"comment:录像时长;default:0"`
+		FileName  string    `json:"fileName" desc:"文件名" gorm:"type:varchar(255);comment:文件名"`
+		Type      string    `json:"type" desc:"录像文件类型" gorm:"type:varchar(255);comment:录像文件类型,flv,mp4,raw,fmp4,hls"`
+		FilePath  string
+		// StreamPath 是合并/列表/下载按流查询的主过滤列。必须用 GORM 自动命名的
+		// 单列索引，不能给显式索引名：EventRecordStream 嵌入了本结构，显式名会在
+		// event_record_streams 上重复创建同名索引（SQLite 索引名全局唯一）→ 迁移
+		// 失败、MP4 插件启动不起来（2026-11-26 真机实证）。
+		// 列类型必须显式 varchar(255)：MySQL 无法直接对 longtext 建索引（需要前缀
+		// 长度），否则升级时 AutoMigrate 会失败。流路径的实际长度远小于 255。
+		StreamPath   string `desc:"流路径" gorm:"index;type:varchar(255);comment:流路径"`
 		AudioCodec   string
 		VideoCodec   string
 		NodeID       string `json:"nodeId" desc:"录制产生的节点 ID(cluster 模式)。单机部署留空。" gorm:"index;type:varchar(128);comment:cluster 节点 ID"`

@@ -140,6 +140,30 @@ func (t *RecordRecoveryTask) scanDirectory(dir string) (RecoveryStats, error) {
 
 		// 跳过目录
 		if info.IsDir() {
+			// 合并临时目录（m7s-merge-*）里是下载副本与拼接中间产物，不是录像；
+			// 崩溃残留不得被恢复扫描登记成录像（B7）。
+			if isMergeTempDirName(info.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		// 合并临时产物（createMergeTempFile 的 ".merge-*.mp4"）不是录像：
+		// 「ffmpeg 已完成、rename 前」崩溃会留下完整 mp4，恢复扫描不得为它登记
+		// 新录像（否则同一场会出现重复行）。同时回收超过 mergeTempDirMaxAge 的
+		// 残留，避免崩溃产物在录像目录里无界堆积（路径来自 Walk 的 Lstat，
+		// 只删普通文件，不跟随符号链接）。
+		if strings.HasPrefix(info.Name(), ".merge-") {
+			if strings.HasSuffix(info.Name(), ".mp4") && info.Mode().IsRegular() &&
+				time.Since(info.ModTime()) > mergeTempDirMaxAge {
+				if err := os.Remove(path); err != nil {
+					t.Warn("segment merge: remove stale merge artifact failed", "path", path, "error", err)
+				} else {
+					t.Info("segment merge: removed stale merge artifact",
+						"path", path, "age", time.Since(info.ModTime()))
+				}
+			}
+			stats.Skipped++
 			return nil
 		}
 

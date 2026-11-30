@@ -76,11 +76,12 @@ func (s *Server) GetStorageForType(storageType string) (storage.Storage, error) 
 }
 
 const (
-	storageUnsupportedBuildSummary = "configured storage type is unavailable in this build"
-	storageNotConfiguredSummary    = "record storage type is no longer configured"
-	storageInvalidConfigSummary    = "configured storage settings are invalid"
-	storageAuthenticationSummary   = "configured storage authentication or settings are invalid"
-	storageUnavailableSummary      = "configured storage is temporarily unavailable"
+	storageUnsupportedBuildSummary  = "configured storage type is unavailable in this build"
+	storageNotConfiguredSummary     = "record storage type is no longer configured"
+	storageInvalidConfigSummary     = "configured storage settings are invalid"
+	storageInvalidObjectPathSummary = "record storage rejected an invalid object path"
+	storageAuthenticationSummary    = "configured storage authentication or settings are invalid"
+	storageUnavailableSummary       = "configured storage is temporarily unavailable"
 )
 
 func storageErrorSummary(err error) string {
@@ -93,6 +94,9 @@ func storageErrorSummary(err error) string {
 		return storageNotConfiguredSummary
 	case errors.Is(err, storage.ErrInvalidStorageConfig):
 		return storageInvalidConfigSummary
+	case errors.Is(err, storage.ErrInvalidObjectPath):
+		// 路径非法是调用方/数据问题，不是存储不可用；独立文案避免误导排障。
+		return storageInvalidObjectPathSummary
 	case storage.IsPermanentConnectionError(err):
 		return storageAuthenticationSummary
 	default:
@@ -124,6 +128,7 @@ func sanitizeStorageStatusForHTTP(current StorageStatus) StorageStatus {
 		storageUnsupportedBuildSummary,
 		storageNotConfiguredSummary,
 		storageInvalidConfigSummary,
+		storageInvalidObjectPathSummary,
 		storageAuthenticationSummary,
 		storageUnavailableSummary:
 	default:
@@ -149,6 +154,8 @@ func storageErrorCategory(err error) string {
 		return "not_configured"
 	case errors.Is(err, storage.ErrInvalidStorageConfig):
 		return "invalid_config"
+	case errors.Is(err, storage.ErrInvalidObjectPath):
+		return "invalid_path"
 	case storage.IsPermanentConnectionError(err):
 		return "permanent_connection"
 	default:

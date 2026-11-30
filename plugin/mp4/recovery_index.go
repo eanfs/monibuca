@@ -28,7 +28,7 @@ import (
 const (
 	// recoveringSuffix 与 pkg 的上传/清理逻辑共用同一份定义。
 	recoveringSuffix = mp4pkg.IndexRecoveringSuffix
-	failedSuffix     = ".failed"
+	failedSuffix     = mp4pkg.IndexFailedSuffix
 )
 
 // RecoveryItem 是恢复任务产出的单个文件，也是移交给上传队列的契约。
@@ -830,6 +830,11 @@ func discoverSidecars(dirs []string, visitedLimit, collectLimit int) (files []st
 				return filepath.SkipAll
 			}
 			if d.IsDir() {
+				// 合并临时目录里的 seg-*.mp4/merged.mp4 不是录像（B7）：跳过整棵
+				// 子树，避免崩溃残留被当作待恢复的媒体/sidecar 登记。
+				if isMergeTempDirName(d.Name()) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			name := d.Name()

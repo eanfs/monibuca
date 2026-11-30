@@ -81,6 +81,18 @@ type MP4Plugin struct {
 			MaxWait     time.Duration `default:"10m" desc:"流中断后等待其恢复的最长时间，超时放弃续录并告警；0 表示等到录制 duration 用尽"`
 			Interval    time.Duration `default:"5s" desc:"续录看护的检查间隔"`
 			MaxSegments int           `default:"0" desc:"单个录制最多产生的段数（首段计入），0 表示不限制"`
+			Merge       struct {
+				Enable     bool   `default:"true" desc:"断流续录产生的多段在录制结束后合并为单文件上传；仅对 local 与 s3 存储生效（oss/cos 未实现下载能力，会跳过并告警）"`
+				FFmpegPath string `default:"ffmpeg" desc:"ffmpeg 可执行文件路径"`
+				// MaxConcurrent 是全局合并并发上限。默认 1 表示全局串行：合并要
+				// 下载段、跑 ffmpeg、再上传，多路同时进行会重现 finalize storm 的
+				// IO 形态（磁盘读放大 + 录制侧 reader too slow）。
+				MaxConcurrent int           `default:"1" desc:"同时执行的合并任务上限，默认 1（全局串行，避免多路同时下载/拼接挤占录制 IO）；0 或负数按 1 处理"`
+				TempDir       string        `desc:"合并临时目录，空则用系统临时目录"`
+				Timeout       time.Duration `default:"30m" desc:"单次合并超时"`
+				SettleTimeout time.Duration `default:"10m" desc:"等待最后一段定稿的最长时间：录制意图结束后按该窗口重试收集段；到期仍与期望段数不符则放弃（保留多段并告警），不会按已有段强行合并"`
+				KeepSegments  bool          `default:"false" desc:"合并成功后是否保留原段对象（排障用）"`
+			} `desc:"多段合并配置"`
 		} `desc:"录制断流自动恢复配置"`
 	} `yaml:"record" desc:"录像配置"`
 
@@ -96,6 +108,17 @@ type MP4Plugin struct {
 	// resumeStore 保存可自动续录的录制意图（mp4.record.autoresume）。
 	// 零值可用；仅在 AutoResume.Enable 时被写入。
 	resumeStore autoResumeStore
+
+	// pendingMerges 保存「录制意图已结束、最后一段尚未定稿」的待合并条目，
+	// 由续录看护 Tick 周期重试（见 segment_merge_trigger.go）。零值可用。
+	pendingMerges pendingMergeStore
+
+	// mergeQueue 是本次插件生命周期独占的录制段合并队列（Merge.Enable 时在
+	// Start 注册）。必须是每实例一个：进程内重启（/api/restart）会造新插件，
+	// 包级实例在上个生命周期已被 dispose，gotask 的 stopOnce 不重置，复用会让
+	// 之后所有入队被静默拒绝。用 atomic.Pointer：Start 写入与看护 Tick goroutine
+	// 的读取没有其它同步边（Tick 在子任务启动时即刻运行），不能靠注册顺序。
+	mergeQueue atomic.Pointer[SegmentMergeQueue]
 
 	// storageValidator 是录制存储校验的测试注入点；生产为 nil，走
 	// Server.ValidateRecordingStorage。API 接线测试不启动完整存储子系统，
@@ -260,6 +283,12 @@ func (p *MP4Plugin) Start() (err error) {
 	p.recoveryTask.Store(recoveryTask)
 	p.AddTask(recoveryTask)
 
+	// 多段合并队列：仅在续录与合并同时开启时注册（两者缺一都没人会登记待
+	// 合并条目，注册空队列纯属浪费）。必须在 autoResumeTask 之前注册：看护
+	// Tick 启动即跑，首轮就应能看到队列。
+	if p.shouldRegisterMergeQueue() {
+		p.startSegmentMergeQueue()
+	}
 	// 录制断流自动恢复看护：仅开启时注册（空闲 Tick 也有开销）。
 	// 独立于 recoveryTask：前者只管崩溃残留定稿，这里管"流恢复后自动续录"。
 	if p.RecordConfig.AutoResume.Enable {
@@ -283,6 +312,12 @@ func (p *MP4Plugin) Start() (err error) {
 		p.PlayAddr = append(p.PlayAddr, fmt.Sprintf("https://{hostName}:%s/mp4/{streamPath}.mp4", port))
 	}
 	return
+}
+
+// shouldRegisterMergeQueue 报告是否需要注册多段合并队列：续录与合并必须同时
+// 开启，缺一都不会有人登记待合并条目（E5）。
+func (p *MP4Plugin) shouldRegisterMergeQueue() bool {
+	return p.RecordConfig.AutoResume.Enable && p.RecordConfig.AutoResume.Merge.Enable
 }
 
 func (p *MP4Plugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {

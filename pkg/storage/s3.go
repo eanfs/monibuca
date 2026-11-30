@@ -363,6 +363,39 @@ func (s *S3Storage) Close() error {
 	return nil
 }
 
+// DownloadTo 把 S3 对象下载到调用方指定的本地路径。
+// 实现 storage.Downloader，供录制多段合并等需要本地文件句柄的场景使用。
+// 与 downloadToTemp 同构，只是目标文件由调用方给出：失败时删除半成品，
+// 对象不存在映射为 ErrFileNotFound。
+func (s *S3Storage) DownloadTo(ctx context.Context, path, localPath string) error {
+	objectKey := s.getObjectKey(path)
+
+	f, err := os.Create(localPath)
+	if err != nil {
+		return fmt.Errorf("failed to create local file %q: %w", localPath, err)
+	}
+
+	if _, err := s.downloader.DownloadWithContext(ctx, f, &s3.GetObjectInput{
+		Bucket: aws.String(s.config.Bucket),
+		Key:    aws.String(objectKey),
+	}); err != nil {
+		f.Close()
+		os.Remove(localPath)
+		if isS3NotFoundError(err) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to download from S3: %w", err)
+	}
+
+	if err := f.Close(); err != nil {
+		os.Remove(localPath)
+		return fmt.Errorf("failed to close local file %q: %w", localPath, err)
+	}
+	return nil
+}
+
+var _ Downloader = (*S3Storage)(nil)
+
 // getObjectKey 获取S3对象键
 func (s *S3Storage) getObjectKey(path string) string {
 	if s.config.PathPrefix != "" {

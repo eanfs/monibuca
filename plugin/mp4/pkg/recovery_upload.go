@@ -116,6 +116,11 @@ func registerRecoveryUploadInFlight(storageType, objectKey, outputPath string) f
 // recoveringSuffix 直接引用它，跨包只有这一处定义。
 const IndexRecoveringSuffix = ".recovering"
 
+// IndexFailedSuffix 是确定性失败（索引损坏/无可用样本）的 sidecar 后缀，形如
+// <media>.m7sidx.failed，恢复流程不会再重试它。plugin/mp4 的 failedSuffix 与
+// 合并后的 sidecar 清理都引用这里，避免多处各写一份后缀表而漂移。
+const IndexFailedSuffix = ".failed"
+
 // recoveryUploadSourceMetadataKey 把「本次恢复产物」的路径写进 pending 行
 // metadata。pending 登记会把文件移进 pending 目录、LocalPath 随之改变，
 // 因此崩溃重入时必须靠这个源标记识别出「仍是同一份产物」。

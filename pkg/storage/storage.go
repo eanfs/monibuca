@@ -103,6 +103,23 @@ type Discarder interface {
 	Discard() error
 }
 
+// Downloader 是 Storage 的可选能力：把对象下载到指定本地路径。
+//
+// 它不是 Storage 的必选方法——只有能把对象取回本地的后端才实现（local 与 s3）。
+// 调用方用类型断言探测：st, ok := storage.(Downloader)。用于需要让本地进程
+// （如 ffmpeg）直接读取远端对象的场景，例如录制多段合并。
+type Downloader interface {
+	// DownloadTo 把 path 指向的对象下载到本地路径 localPath。
+	//
+	// 目标已存在时覆盖。源对象不存在必须返回 ErrFileNotFound；失败时不得留下
+	// 半成品文件，否则调用方会把残缺数据当成完整对象继续处理。
+	//
+	// 只有本地实现承诺「对象路径非法/越界返回 ErrInvalidObjectPath」；对象存储
+	// 实现不承诺这一映射（错误可能来自服务端，语义由各后端解释）。调用方若需
+	// 区分「坏路径」与「不存在」，应优先依赖本地实现或自行校验。
+	DownloadTo(ctx context.Context, path, localPath string) error
+}
+
 // FileInfo 文件信息
 type FileInfo struct {
 	Name         string    `json:"name"`
@@ -123,8 +140,11 @@ func CreateStorage(t string, config any) (Storage, error) {
 
 // 错误定义
 var (
-	ErrUnsupportedStorageType   = fmt.Errorf("unsupported storage type")
-	ErrInvalidStorageConfig     = fmt.Errorf("invalid storage config")
+	ErrUnsupportedStorageType = fmt.Errorf("unsupported storage type")
+	ErrInvalidStorageConfig   = fmt.Errorf("invalid storage config")
+	// ErrInvalidObjectPath 表示对象路径非法或越界（空路径、绝对路径、含 ".." 逃逸）。
+	// 与 ErrFileNotFound 区分：这是调用方提供了坏路径，不是对象不存在。
+	ErrInvalidObjectPath        = fmt.Errorf("invalid object path")
 	ErrFileNotFound             = fmt.Errorf("file not found")
 	ErrStorageNotAvailable      = fmt.Errorf("storage not available")
 	ErrStorageTypeNotConfigured = fmt.Errorf("storage type not configured")

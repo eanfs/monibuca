@@ -7,15 +7,15 @@ import (
 
 // PropertyDef 属性定义
 type PropertyDef struct {
-	Type        string   `json:"type"`                  // string, number, boolean, object, array
-	Default     any      `json:"default,omitempty"`     // 默认值
-	Description string   `json:"desc,omitempty"`        // 描述
-	Enum        []string `json:"enum,omitempty"`        // 枚举值
-	Required    bool     `json:"required,omitempty"`    // 是否必填
-	Min         *float64 `json:"min,omitempty"`         // 最小值（number类型）
-	Max         *float64 `json:"max,omitempty"`         // 最大值（number类型）
-	Pattern     string   `json:"pattern,omitempty"`     // 正则模式（string类型）
-	Properties  Schema   `json:"properties,omitempty"`  // 嵌套对象的属性
+	Type        string   `json:"type"`                 // string, number, boolean, object, array
+	Default     any      `json:"default,omitempty"`    // 默认值
+	Description string   `json:"desc,omitempty"`       // 描述
+	Enum        []string `json:"enum,omitempty"`       // 枚举值
+	Required    bool     `json:"required,omitempty"`   // 是否必填
+	Min         *float64 `json:"min,omitempty"`        // 最小值（number类型）
+	Max         *float64 `json:"max,omitempty"`        // 最大值（number类型）
+	Pattern     string   `json:"pattern,omitempty"`    // 正则模式（string类型）
+	Properties  Schema   `json:"properties,omitempty"` // 嵌套对象的属性
 }
 
 // Schema 配置 Schema

@@ -1127,22 +1127,19 @@ func (s *Server) DeleteRecord(ctx context.Context, req *pb.ReqRecordDelete) (res
 		if strings.HasPrefix(filePath, "http://") || strings.HasPrefix(filePath, "https://") {
 			s.Error("cannot delete remote HTTP file", "url", filePath)
 			return fmt.Errorf("文件 %s 为网络资源，无法删除", filePath)
-		} else if filepath.IsAbs(filePath) {
-			return os.Remove(filePath)
-		} else {
-			st, err := s.GetStorageForType(recordFile.StorageType)
-			if err != nil {
-				s.Error("resolve record storage for delete failed",
-					"storageType", recordFile.StorageType,
-					"error", storageErrorSummary(err))
-				return newSanitizedStorageError("record storage unavailable", err)
-			}
-			if recordFile.StorageType == "" || recordFile.StorageType == string(storage.StorageTypeLocal) {
-				if local, ok := st.(*storage.LocalStorage); ok {
-					return os.Remove(local.GetFullPath(filePath, recordFile.StorageLevel))
-				}
-			}
-			if err := st.Delete(ctx, filePath); err != nil {
+		}
+		st, err := s.GetStorageForType(recordFile.StorageType)
+		if err != nil {
+			s.Error("resolve record storage for delete failed",
+				"storageType", recordFile.StorageType,
+				"error", storageErrorSummary(err))
+			return newSanitizedStorageError("record storage unavailable", err)
+		}
+		if local, ok := st.(*storage.LocalStorage); ok {
+			// 绝对路径（历史数据）与相对路径共用同一校验入口：绝对路径只允许
+			// 删除落在已配置存储目录内的文件，相对路径按 storage_level 选主/备
+			// 目录。否则 DB 一旦被污染，这里就是任意文件删除。
+			if err := local.DeleteObject(ctx, filePath, recordFile.StorageLevel); err != nil {
 				s.Error("delete record storage file failed",
 					"storageType", recordFile.StorageType,
 					"error", storageErrorSummary(err))
@@ -1150,6 +1147,21 @@ func (s *Server) DeleteRecord(ctx context.Context, req *pb.ReqRecordDelete) (res
 			}
 			return nil
 		}
+		// 非本地存储的对象键不会以绝对路径出现，遇到即数据异常，拒绝而不是
+		// 退回 os.Remove 删本机文件。
+		if filepath.IsAbs(filePath) {
+			s.Error("refuse to delete absolute path for non-local storage",
+				"storageType", recordFile.StorageType,
+				"filePath", filePath)
+			return newSanitizedStorageError("record storage operation failed", storage.ErrInvalidObjectPath)
+		}
+		if err := st.Delete(ctx, filePath); err != nil {
+			s.Error("delete record storage file failed",
+				"storageType", recordFile.StorageType,
+				"error", storageErrorSummary(err))
+			return newSanitizedStorageError("record storage operation failed", err)
+		}
+		return nil
 	}
 
 	// 先校验所有实体文件均可删除，再开启事务，保证原子性
