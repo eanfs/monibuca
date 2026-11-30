@@ -82,7 +82,7 @@ type MP4Plugin struct {
 			Interval    time.Duration `default:"5s" desc:"续录看护的检查间隔"`
 			MaxSegments int           `default:"0" desc:"单个录制最多产生的段数（首段计入），0 表示不限制"`
 			Merge       struct {
-				Enable     bool   `default:"true" desc:"断流续录产生的多段在录制结束后合并为单文件上传"`
+				Enable     bool   `default:"true" desc:"断流续录产生的多段在录制结束后合并为单文件上传；仅对 local 与 s3 存储生效（oss/cos 未实现下载能力，会跳过并告警）"`
 				FFmpegPath string `default:"ffmpeg" desc:"ffmpeg 可执行文件路径"`
 				// MaxConcurrent 是全局合并并发上限。默认 1 表示全局串行：合并要
 				// 下载段、跑 ffmpeg、再上传，多路同时进行会重现 finalize storm 的

@@ -365,8 +365,9 @@ func TestMergeTaskRequeuesWhenDBNotCommitted(t *testing.T) {
 	// （重登记带 1 分钟 retryAfter，退避未到的 tick 只会保留条目。）
 	failUpdate.Store(false)
 	var reqs []mergeRequest
-	p.tickPendingMerges(time.Now().Add(mergeRequeueBackoff+time.Second), collectMergeSegments, func(req mergeRequest) {
+	p.tickPendingMerges(time.Now().Add(mergeRequeueBackoff+time.Second), collectMergeSegments, func(req mergeRequest) bool {
 		reqs = append(reqs, req)
+		return true
 	})
 	if len(reqs) != 1 {
 		t.Fatalf("enqueued = %v, want 1 after DB recovered", reqs)
@@ -594,7 +595,7 @@ func TestPendingMergeRequeueBackoff(t *testing.T) {
 		return emptySegments(2), nil
 	}
 	var reqs []mergeRequest
-	enqueue := func(r mergeRequest) { reqs = append(reqs, r) }
+	enqueue := func(r mergeRequest) bool { reqs = append(reqs, r); return true }
 
 	// 退避未到：条目保留且计数不变，不产生任何入队。
 	p.tickPendingMerges(now, collect, enqueue)
@@ -775,7 +776,7 @@ func TestTickPendingMergesWaitsForPendingUploads(t *testing.T) {
 	collect := func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 		return emptySegments(2), nil
 	}
-	enqueue := func(r mergeRequest) { enqueued = append(enqueued, r) }
+	enqueue := func(r mergeRequest) bool { enqueued = append(enqueued, r); return true }
 
 	p.tickPendingMerges(now, collect, enqueue)
 	if len(enqueued) != 0 {
@@ -883,5 +884,57 @@ func TestResumeRecordingExpiredTakesIntentByPointer(t *testing.T) {
 	entries := p.pendingMerges.snapshot()
 	if len(entries) != 1 || entries[0].streamPath != "live/b" {
 		t.Fatalf("pending merges = %+v, want one entry for live/b", entries)
+	}
+}
+
+// TestMergeTaskRequeuesWhenUploadOutcomeUnknown 钉住「FinalizeFromTemp 成功、
+// Close 失败」的处理：对象可能已在服务端替换完成，不能删除标记，也不能就此放弃
+// ——必须按「首段已替换但 DB 未提交」重登记，下一轮靠首段大小决定收敛还是重做。
+//
+// 把返回改成 fail(err)（删标记）或直接 return err（不重登记）→ 条目数不为 1，
+// 本用例变红。
+func TestMergeTaskRequeuesWhenUploadOutcomeUnknown(t *testing.T) {
+	db := newSegmentMergeTestDB(t)
+	backend := &fakeMergeBackend{
+		sizes:        map[string]int64{"cam/a.mp4": 1, "cam/b.mp4": 1},
+		closeErrPath: "cam/a.mp4",
+		closeErr:     errors.New("connection reset after CompleteMultipartUpload"),
+	}
+	p := &MP4Plugin{Plugin: m7s.Plugin{DB: db}}
+	p.RecordConfig.AutoResume.Enable = true
+	p.RecordConfig.AutoResume.Merge.Enable = true
+	p.RecordConfig.AutoResume.Merge.TempDir = t.TempDir()
+	p.RecordConfig.AutoResume.Merge.SettleTimeout = 10 * time.Minute
+	q := &SegmentMergeQueue{
+		plugin: p,
+		runner: &fakeMergeRunner{backend: backend},
+		storageResolver: func(string) (storage.Storage, error) {
+			return &fakeDownloadBackend{fakeMergeBackend: backend}, nil
+		},
+	}
+	q.collect = collectMergeSegments
+
+	segs := insertMergeRecords(t, db, "cam/obj", "fake", []string{"cam/a.mp4", "cam/b.mp4"})
+	since := time.Now().Add(-time.Hour)
+	until := time.Now().Add(time.Minute)
+	task := &SegmentMergeTask{
+		queue: q, streamPath: "cam/obj", since: since, until: until,
+		expected: 2, segments: segs, done: make(chan struct{}),
+	}
+	task.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := task.Go(); err != nil {
+		t.Fatalf("Go() = %v, want nil (errors are reported through the pending entry)", err)
+	}
+	entries := p.pendingMerges.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("pending merge entries = %d, want 1 (unknown upload outcome must be re-queued)", len(entries))
+	}
+	e := entries[0]
+	if e.streamPath != "cam/obj" || !e.since.Equal(since) || !e.until.Equal(until) || e.expected != 2 || e.retried != 1 {
+		t.Fatalf("re-queued entry = %+v, want the same window and retried=1", e)
+	}
+	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; !ok {
+		t.Fatal("merge marker must be kept so the next round can converge")
 	}
 }

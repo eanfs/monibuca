@@ -297,21 +297,20 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 	now := time.Now()
 	if until.IsZero() {
 		until = now
-	} else {
-		// created_at 列可能只到秒级：cutoff 与新会话首段落在同一秒时，
-		// created_at <= cutoff 会把新段收进旧窗口。回退 1 秒作为保护边距：
-		// 宁可漏掉旧会话最后 1 秒内写入的段（只是少合一段，数据不丢），
-		// 也不能收进新会话的段。
-		until = until.Add(-time.Second)
-		if until.Before(it.since) {
-			// 上界早于本场起点：取「since - 回看容差 - 1ns」得到真正空的窗口
-			// （收集条件是 created_at >= since-容差 且 <= until）。只 clamp 到
-			// since 仍会收进 [since-2s, since) 的段；绝不能前移到 now——那会把
-			// 新会话的段重新收进来。该场跳过合并，数据完整保留。
-			p.Debug("segment merge: cutoff before recording start, using an empty window",
-				"streamPath", it.streamPath, "since", it.since, "cutoff", until)
-			until = it.since.Add(-segmentLookbackSlack - time.Nanosecond)
-		}
+	}
+	// 两条路径都要回退 1 秒：created_at 列可能只到秒级，新会话首段与上界落在
+	// 同一秒时，created_at <= until 会把新段收进旧窗口（零 cutoff 的 stop 路径
+	// 同样会与紧接着的新会话撞秒）。宁可漏掉旧会话最后 1 秒内写入的段（只是少合
+	// 一段，数据完整保留），也不能收进新会话的段。
+	until = until.Add(-time.Second)
+	if until.Before(it.since) {
+		// 上界早于本场起点：取「since - 回看容差 - 1ns」得到真正空的窗口
+		// （收集条件是 created_at >= since-容差 且 <= until）。只 clamp 到
+		// since 仍会收进 [since-2s, since) 的段；绝不能前移到 now——那会把
+		// 新会话的段重新收进来。该场跳过合并，数据完整保留。
+		p.Debug("segment merge: cutoff before recording start, using an empty window",
+			"streamPath", it.streamPath, "since", it.since, "cutoff", until)
+		until = it.since.Add(-segmentLookbackSlack - time.Nanosecond)
 	}
 	dropped := p.pendingMerges.put(pendingMerge{
 		streamPath: it.streamPath,
@@ -352,7 +351,7 @@ func (p *MP4Plugin) trackPendingMergeUntil(it *resumeIntent, until time.Time) {
 //   - 其余保留，段数变化时记一条 Debug；到期仍不相等则放弃（数据完整保留）。
 func (p *MP4Plugin) tickPendingMerges(now time.Time,
 	collect func(db *gorm.DB, streamPath string, since, until time.Time, limit int) ([]m7s.RecordStream, error),
-	enqueue func(mergeRequest),
+	enqueue func(mergeRequest) bool,
 ) {
 	if !p.RecordConfig.AutoResume.Merge.Enable {
 		return
@@ -424,7 +423,7 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 		if count >= 2 && count == e.expected {
 			// 段已定稿但对象还没上传成功（上传失败 + 延迟入库）：现在合并会在
 			// 下载阶段 404 并永久丢掉这一场。保留条目，等补传调度完成。
-			if p.pendingUploadBlocked(e.streamPath) {
+			if p.pendingUploadBlocked(e.streamPath, e.since) {
 				p.keepPendingMergeForPendingUpload(e, now, expired)
 				continue
 			}
@@ -462,7 +461,7 @@ func (p *MP4Plugin) tickPendingMerges(now time.Time,
 // 后删除：入队本身是同步的（Enqueue 内部再收集一次），删除放在其后才不会出现
 // 「条目已删、入队失败」。入队被 Enqueue 内部拒绝（超出段数上限 / shouldMerge
 // 为假）时不做重试——这些都不是暂时性失败，仅记 Debug。
-func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(mergeRequest)) {
+func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(mergeRequest) bool) {
 	if !p.pendingMerges.has(e.streamPath, e.gen) {
 		p.Debug("segment merge: pending entry removed before enqueue, skipping",
 			"streamPath", e.streamPath, "expected", e.expected)
@@ -476,7 +475,14 @@ func (p *MP4Plugin) enqueuePendingMerge(e pendingMerge, count int, enqueue func(
 	p.Info("segment merge enqueued from pending table",
 		"streamPath", e.streamPath, "segments", count, "expected", e.expected,
 		"since", e.since, "until", e.until)
-	enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected, baseDir: e.baseDir, retried: e.retried})
+	if !enqueue(mergeRequest{streamPath: e.streamPath, since: e.since, until: e.until, expected: e.expected, baseDir: e.baseDir, retried: e.retried}) {
+		// 队列未接纳（同流合并竞态 / Enqueue 内部 collect 瞬时失败等）：绝不删除条目。
+		// 删掉就等于这一场永远不再合并；保留后下一轮 Tick 会重试，最迟到 deadline
+		// 放弃（数据完整保留多段）。Enqueue 内部已记录本次拒绝的可见日志。
+		p.Debug("segment merge: queue did not accept request, keeping pending entry",
+			"streamPath", e.streamPath, "expected", e.expected)
+		return
+	}
 	if !p.pendingMerges.removeIf(e.streamPath, e.gen) {
 		// 入队期间条目已被删除（例如并发的 StopRecord 路径处理过）：只记 Debug，
 		// 同流的其它条目不受影响。
@@ -599,16 +605,26 @@ func (p *MP4Plugin) mergeSettleTimeout() time.Duration {
 // 即使补传随后成功也不会再合并——正好落在本功能最想覆盖的「网络抖动/IO 风暴
 // 导致上传失败」场景。命中时保留待合并条目，等补传调度完成。
 //
+// 只统计「本次窗口内、仍会自动重试」的任务：
+//   - upload_tasks 行成功后不删除，失败行在补传耗尽后也永久保留（status=3）。
+//     不限定 created_at 会让该流历史上任何一条陈旧失败行永久停掉它的合并；
+//   - retry_count >= max_retries 的行不会再被补传调度处理，等它们只会把条目
+//     拖到续期上限后放弃；此时让合并照常尝试，下载失败会走可见的重登记告警。
+//
 // 查询失败按「无待传」处理（与没有该守卫时行为一致），不能因一次 DB 抖动
 // 永久卡住合并。
-func (p *MP4Plugin) pendingUploadBlocked(streamPath string) bool {
+func (p *MP4Plugin) pendingUploadBlocked(streamPath string, since time.Time) bool {
 	if p.DB == nil || streamPath == "" {
 		return false
 	}
+	query := p.DB.Model(&m7s.UploadTask{}).
+		Where("stream_path = ? AND status <> ? AND retry_count < max_retries",
+			streamPath, m7s.UploadStatusSuccess)
+	if !since.IsZero() {
+		query = query.Where("created_at >= ?", since.Add(-segmentLookbackSlack))
+	}
 	var n int64
-	err := p.DB.Model(&m7s.UploadTask{}).
-		Where("stream_path = ? AND status <> ?", streamPath, m7s.UploadStatusSuccess).
-		Count(&n).Error
+	err := query.Count(&n).Error
 	if err != nil {
 		p.Debug("segment merge: query pending uploads failed, assuming none",
 			"streamPath", streamPath, "error", err)

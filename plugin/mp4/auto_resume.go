@@ -253,7 +253,7 @@ func (t *autoResumeTask) Tick(any) {
 	// 队列是每插件实例一个（重启会造新插件、旧队列已 dispose）。字段是
 	// atomic.Pointer：Start 写、本 Tick 读，不依赖注册顺序建立 happens-before。
 	// 队列注册被拒时为 nil，tick 会保留条目到 deadline 再告警。
-	var enqueue func(mergeRequest)
+	var enqueue func(mergeRequest) bool
 	if q := t.plugin.mergeQueue.Load(); q != nil {
 		enqueue = q.Enqueue
 	}
@@ -292,10 +292,18 @@ func (p *MP4Plugin) registerResumeIntentWithCutoff(streamPath string, conf confi
 	if !p.RecordConfig.AutoResume.Enable || duration <= 0 {
 		return
 	}
+	// 窗口下界取本次录制启动前捕获的 cutoff（而不是登记时刻）：录制任务可能在
+	// WaitStarted 返回前就已开片入库，用登记时刻会让「首段 created_at 早于 since」，
+	// 只能靠回看容差兜底，而回看容差又会把紧邻上一场会话的段收进来。cutoff 恒早于
+	// 本场首段，窗口下界因此是结构性的（配合 collectMergeSegments 的 end_time 守卫）。
+	since := now
+	if !cutoff.IsZero() {
+		since = cutoff
+	}
 	it := &resumeIntent{
 		streamPath: streamPath,
 		conf:       conf,
-		since:      now,
+		since:      since,
 		deadline:   now.Add(duration),
 	}
 	it.segments.Store(1)

@@ -476,8 +476,13 @@ func TestMergeAndReplaceObjectKeepSegments(t *testing.T) {
 }
 
 // TestMergeAndReplaceUploadFailureLeavesOriginals 钉住上传失败时整体放弃：
-// 返回错误、不删除任何原段、DB 不变、标记被清理；且此时 merged 的所有权已移交
-// 存储后端（FinalizeFromTemp 成功），临时目录必须保留。
+// 返回错误、不删除任何原段、DB 不变；且此时 merged 的所有权已移交存储后端
+// （FinalizeFromTemp 成功），临时目录必须保留。
+//
+// 标记必须**保留**：FinalizeFromTemp 成功后 Close 失败意味着对象可能已在服务端
+// 替换完成（CompleteMultipartUpload 响应丢失）。删掉标记会让下一轮把已含全部
+// 内容的首段再与余段拼接，产生重复内容。保留标记时下一轮按首段大小决定收敛还是
+// 重做（大小未变 → 删标记重做，见 TestMergeAndReplaceConvergesAfter... 系列）。
 func TestMergeAndReplaceUploadFailureLeavesOriginals(t *testing.T) {
 	backend := &fakeMergeBackend{closeErrPath: "cam/a.mp4", closeErr: errors.New("upload failed")}
 	task, db, _ := newObjectMergeTask(t, backend, nil, false)
@@ -494,9 +499,9 @@ func TestMergeAndReplaceUploadFailureLeavesOriginals(t *testing.T) {
 	if visible := visibleMergeRecords(t, db, streamPath); len(visible) != 2 {
 		t.Fatalf("visible records = %d, want 2 (DB untouched)", len(visible))
 	}
-	// 首段未被成功替换（Close 失败）→ 标记必须清理，避免下次把「相等」误当残留。
-	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; ok {
-		t.Fatal("merge marker must be removed when the first segment was not replaced")
+	// 上传结果不确定（服务端可能已替换首段）→ 标记必须保留，供下一轮收敛判定。
+	if _, ok := backend.objects[markerPathFor("cam/a.mp4")]; !ok {
+		t.Fatal("merge marker must be kept when the upload outcome is unknown (finalized but Close failed)")
 	}
 
 	var finalizedPath string
@@ -1100,12 +1105,13 @@ func newLocalSidecarMerge(t *testing.T) (*SegmentMergeTask, *gorm.DB, *storage.L
 }
 
 // TestMergeLocalRemovesSegmentSidecars 钉住 M9：正常合并成功后清理首段与余段
-// 遗留的 .m7sidx / .m7sidx.recovering，否则启动恢复会按旧索引为同一路径再插一行
-// （余段的对象与 DB 行已删，残留 sidecar 会凭空复活一条记录）。
+// 遗留的 .m7sidx / .m7sidx.recovering / .m7sidx.failed，否则启动恢复会按旧索引
+// 为同一路径再插一行（余段的对象与 DB 行已删，残留 sidecar 会凭空复活一条记录）；
+// .failed 虽不再重试，同样是已删除段的孤儿产物，必须一并清掉。
 func TestMergeLocalRemovesSegmentSidecars(t *testing.T) {
 	task, db, _, segs, seg1, seg2 := newLocalSidecarMerge(t)
 	for _, base := range []string{seg1, seg2} {
-		for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
+		for _, suffix := range []string{".m7sidx", ".m7sidx.recovering", ".m7sidx.failed"} {
 			if err := os.WriteFile(base+suffix, []byte("idx"), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -1116,7 +1122,7 @@ func TestMergeLocalRemovesSegmentSidecars(t *testing.T) {
 		t.Fatalf("mergeAndReplace: %v", err)
 	}
 	for _, base := range []string{seg1, seg2} {
-		for _, suffix := range []string{".m7sidx", ".m7sidx.recovering"} {
+		for _, suffix := range []string{".m7sidx", ".m7sidx.recovering", ".m7sidx.failed"} {
 			if _, err := os.Stat(base + suffix); !os.IsNotExist(err) {
 				t.Fatalf("sidecar %q must be removed (err = %v)", base+suffix, err)
 			}

@@ -214,7 +214,7 @@ func TestRegisterResumeIntentKeepsPreviousSessionPendingMerge(t *testing.T) {
 			}
 			return emptySegments(2), nil
 		},
-		func(req mergeRequest) { enqueued = append(enqueued, req) },
+		func(req mergeRequest) bool { enqueued = append(enqueued, req); return true },
 	)
 	if len(enqueued) != 1 || !enqueued[0].since.Equal(since1) || !enqueued[0].until.Equal(until1) {
 		t.Fatalf("enqueued = %+v, want the previous session merged", enqueued)
@@ -249,7 +249,7 @@ func TestPendingMergeExpiredSessionDoesNotAffectNewSession(t *testing.T) {
 			}
 			return emptySegments(1), nil
 		},
-		func(req mergeRequest) { enqueued = append(enqueued, req) },
+		func(req mergeRequest) bool { enqueued = append(enqueued, req); return true },
 	)
 
 	if len(enqueued) != 1 || !enqueued[0].since.Equal(since2) {
@@ -310,7 +310,7 @@ func TestTickPendingMerges(t *testing.T) {
 			func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 				return emptySegments(1), nil
 			},
-			func(req mergeRequest) { enqueued = append(enqueued, req) },
+			func(req mergeRequest) bool { enqueued = append(enqueued, req); return true },
 		)
 
 		if len(enqueued) != 0 {
@@ -333,7 +333,7 @@ func TestTickPendingMerges(t *testing.T) {
 			return emptySegments(2), nil
 		}
 		tick := func() {
-			p.tickPendingMerges(now, collect, func(req mergeRequest) { enqueued = append(enqueued, req) })
+			p.tickPendingMerges(now, collect, func(req mergeRequest) bool { enqueued = append(enqueued, req); return true })
 		}
 		tick()
 		if len(enqueued) != 1 {
@@ -363,7 +363,7 @@ func TestTickPendingMerges(t *testing.T) {
 		collect := func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 			return emptySegments(2), nil
 		}
-		enqueue := func(req mergeRequest) { enqueued = append(enqueued, req) }
+		enqueue := func(req mergeRequest) bool { enqueued = append(enqueued, req); return true }
 
 		p.tickPendingMerges(now, collect, enqueue)
 		if len(enqueued) != 0 {
@@ -391,7 +391,7 @@ func TestTickPendingMerges(t *testing.T) {
 			func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 				return emptySegments(1), nil
 			},
-			func(req mergeRequest) { enqueued = append(enqueued, req) },
+			func(req mergeRequest) bool { enqueued = append(enqueued, req); return true },
 		)
 
 		if len(enqueued) != 0 {
@@ -410,7 +410,7 @@ func TestTickPendingMerges(t *testing.T) {
 			func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 				return nil, errors.New("db down")
 			},
-			func(mergeRequest) { t.Fatal("must not enqueue after collect error") },
+			func(mergeRequest) bool { t.Fatal("must not enqueue after collect error"); return true },
 		)
 		assertPendingMerge(t, p)
 
@@ -419,7 +419,7 @@ func TestTickPendingMerges(t *testing.T) {
 			func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 				return nil, errors.New("db down")
 			},
-			func(mergeRequest) { t.Fatal("must not enqueue after collect error") },
+			func(mergeRequest) bool { t.Fatal("must not enqueue after collect error"); return true },
 		)
 		if n := len(p.pendingMerges.snapshot()); n != 0 {
 			t.Fatalf("entry left after deadline despite collect error: %d", n)
@@ -460,7 +460,7 @@ func TestTickPendingMerges(t *testing.T) {
 				gotLimit = limit
 				return emptySegments(1), nil
 			},
-			func(mergeRequest) {},
+			func(mergeRequest) bool { return true },
 		)
 
 		if gotLimit != 0 {
@@ -480,7 +480,7 @@ func TestTickPendingMerges(t *testing.T) {
 				p.pendingMerges.removeIf(entry.streamPath, entry.gen)
 				return emptySegments(2), nil
 			},
-			func(req mergeRequest) { enqueued = append(enqueued, req) },
+			func(req mergeRequest) bool { enqueued = append(enqueued, req); return true },
 		)
 
 		if len(enqueued) != 0 {
@@ -501,13 +501,14 @@ func TestTickPendingMerges(t *testing.T) {
 			func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 				return emptySegments(2), nil
 			},
-			func(req mergeRequest) {
+			func(req mergeRequest) bool {
 				enqueued = append(enqueued, req)
 				// 入队期间同流另一场录制结束、登记了新条目：按代次删除不能碰它。
 				p.pendingMerges.put(pendingMerge{
 					streamPath: req.streamPath, since: newerSince, until: now,
 					expected: 5, deadline: now.Add(10 * time.Minute),
 				})
+				return true
 			},
 		)
 
@@ -549,7 +550,7 @@ func TestTickPendingMergesUntilExcludesNewSessionSegments(t *testing.T) {
 
 	var enqueued []mergeRequest
 	p.tickPendingMerges(time.Now(), collectMergeSegments,
-		func(req mergeRequest) { enqueued = append(enqueued, req) })
+		func(req mergeRequest) bool { enqueued = append(enqueued, req); return true })
 
 	if len(enqueued) != 0 {
 		t.Fatalf("enqueued = %v, want none（新会话的段不得进入旧会话的合并窗口）", enqueued)
@@ -580,7 +581,7 @@ func TestTickPendingMergesMultipleSessionsPerStream(t *testing.T) {
 		func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 			return emptySegments(2), nil
 		},
-		func(req mergeRequest) { enqueued = append(enqueued, req) },
+		func(req mergeRequest) bool { enqueued = append(enqueued, req); return true },
 	)
 
 	if len(enqueued) != 2 {
@@ -615,7 +616,7 @@ func TestTickPendingMergesKeepsEntryWhileQueueBusy(t *testing.T) {
 	collect := func(*gorm.DB, string, time.Time, time.Time, int) ([]m7s.RecordStream, error) {
 		return emptySegments(2), nil
 	}
-	p.tickPendingMerges(now, collect, func(mergeRequest) { enqueued++ })
+	p.tickPendingMerges(now, collect, func(mergeRequest) bool { enqueued++; return true })
 	if enqueued != 0 {
 		t.Fatalf("enqueued while queue busy = %d, want 0", enqueued)
 	}
@@ -625,7 +626,7 @@ func TestTickPendingMergesKeepsEntryWhileQueueBusy(t *testing.T) {
 
 	// 合并结束、槽位释放 -> 下一轮入队。
 	q.inflight.Delete("live/a")
-	p.tickPendingMerges(now, collect, func(mergeRequest) { enqueued++ })
+	p.tickPendingMerges(now, collect, func(mergeRequest) bool { enqueued++; return true })
 	if enqueued != 1 {
 		t.Fatalf("enqueued after merge finished = %d, want 1", enqueued)
 	}
@@ -652,7 +653,7 @@ func TestTickPendingMergesMergeDisabled(t *testing.T) {
 			t.Fatal("must not collect while merge is disabled")
 			return nil, nil
 		},
-		func(mergeRequest) { t.Fatal("must not enqueue while merge is disabled") },
+		func(mergeRequest) bool { t.Fatal("must not enqueue while merge is disabled"); return true },
 	)
 	if n := len(p.pendingMerges.snapshot()); n != 1 {
 		t.Fatalf("entry count = %d, want untouched 1", n)
@@ -740,7 +741,7 @@ func TestTickPendingMergesWaitsForActiveRecording(t *testing.T) {
 		t.Fatal("must not collect while recording is active")
 		return nil, nil
 	}
-	noEnqueue := func(mergeRequest) { t.Fatal("must not enqueue while recording is active") }
+	noEnqueue := func(mergeRequest) bool { t.Fatal("must not enqueue while recording is active"); return true }
 
 	// 未到期 + 仍活跃：直接保留，**不续期、不计数**。两次 Tick 间隔 5s 的
 	// 场景钉住「续期计数只在 deadline 真正到期时才增加」——每个 Tick 都计数会

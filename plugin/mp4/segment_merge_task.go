@@ -121,17 +121,22 @@ type SegmentMergeQueue struct {
 //   - 同一 streamPath 已在合并中：本次丢弃（同流串行），Warn 级可见；触发层的
 //     待合并条目会保留到下一轮 Tick 重试。
 //
+// 返回值 accepted 表示本次请求是否真的被队列接纳（占用了去重槽位并注册了任务）。
+// 调用方（看护 Tick）据此决定是否删除待合并条目：未接纳时必须保留条目，否则
+// 「collect 瞬时失败」「同流合并竞态」这类可重试的拒绝会让该场合并永久丢失。
+// 此时 Enqueue 均已记录可见日志，下一轮 Tick 会重试，最迟到条目 deadline 放弃。
+//
 // 只有真正入队后才持有去重槽位；槽位值是该任务指针，由其 Go 退出的 defer
 // 与 OnDispose 兜底释放（按指针比对归属）。
-func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
+func (q *SegmentMergeQueue) Enqueue(req mergeRequest) (accepted bool) {
 	if req.streamPath == "" {
 		q.Debug("segment merge skipped: empty streamPath")
-		return
+		return false
 	}
 	if req.since.IsZero() {
 		// 零值 since 会让 created_at >= since-2s 退化成查全表（几乎匹配所有历史段）。
 		q.Warn("segment merge skipped: recording start time is zero", "streamPath", req.streamPath)
-		return
+		return false
 	}
 	if _, ok := q.inflight.Load(req.streamPath); ok {
 		// 已知限制（有意保留）：去重键只用 streamPath，不用 streamPath+since 复合键。
@@ -141,7 +146,7 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		// 线上默认看不到 Debug，这种情况必须可见，故用 Warn。
 		q.Warn("segment merge dropped: same stream already merging",
 			"streamPath", req.streamPath, "since", req.since)
-		return
+		return false
 	}
 
 	collect, db, ok := q.segmentSource()
@@ -149,21 +154,21 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 		// 既没有注入的 collect 也没有数据库（gorm 对 nil DB 会 panic）。合并依赖
 		// record_streams，这是配置前提；显式告警而不是静默失败。
 		q.Warn("segment merge skipped: database not configured", "streamPath", req.streamPath)
-		return
+		return false
 	}
 	limit := q.segmentLimit()
 	segs, err := collect(db, req.streamPath, req.since, req.until, limit)
 	if err != nil {
 		q.Warn("segment merge: collect segments failed",
 			"streamPath", req.streamPath, "since", req.since, "until", req.until, "error", err)
-		return
+		return false
 	}
 	// 第二道防线：collect 应只返回 limit+1 行（含注入实现），这里仍按实际
 	// 长度判断，防止自定义 collect 无视 limit 传入超大切片。
 	if len(segs) > limit {
 		q.Warn("segment merge skipped: too many segments",
 			"streamPath", req.streamPath, "segments", len(segs), "limit", limit)
-		return
+		return false
 	}
 	// 段数必须与本次录制意图的期望严格相等（A2）：多出说明窗口里混进了显式
 	// fragment 分片链、上一场会话或同流并发的另一路录制；不足说明最后一段尚未
@@ -171,7 +176,7 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 	if req.expected > 0 && len(segs) != req.expected {
 		q.Warn("segment merge skipped: segments do not match recording intent — fragment chain, foreign session, or unsettled segment",
 			"streamPath", req.streamPath, "segments", len(segs), "expected", req.expected)
-		return
+		return false
 	}
 	if !shouldMergeInBaseDir(segs, req.baseDir) {
 		if mergeCodecFieldsUnverifiable(segs) {
@@ -179,11 +184,11 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 			// 默认日志级别必须可见，不能埋进 Debug。
 			q.Warn("segment merge skipped: audio/video codec fields are all empty, cannot verify consistency",
 				"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir)
-			return
+			return false
 		}
 		q.Debug("segment merge skipped: insufficient or inconsistent segments",
 			"streamPath", req.streamPath, "segments", len(segs), "baseDir", req.baseDir)
-		return
+		return false
 	}
 
 	// 先构造任务，再把「任务指针」作为槽位值存进去：释放时必须能比对归属，
@@ -203,16 +208,17 @@ func (q *SegmentMergeQueue) Enqueue(req mergeRequest) {
 	if _, loaded := q.inflight.LoadOrStore(req.streamPath, mergeTask); loaded {
 		q.Warn("segment merge dropped: same stream already merging",
 			"streamPath", req.streamPath, "since", req.since)
-		return
+		return false
 	}
 
 	if !q.add(mergeTask) {
-		return
+		return false
 	}
 	// 只在队列真正接纳后记录，避免队列未运行时同一次请求同时出现「queued」与
 	// 「not registered/rejected」两条矛盾日志。
 	q.Info("segment merge queued",
 		"streamPath", req.streamPath, "segments", len(segs), "since", req.since)
+	return true
 }
 
 // add 是入队的唯一执行点：生产走 Work.AddTask，测试可替换为同步记录器。

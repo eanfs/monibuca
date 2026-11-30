@@ -28,7 +28,7 @@ import (
 const (
 	// recoveringSuffix 与 pkg 的上传/清理逻辑共用同一份定义。
 	recoveringSuffix = mp4pkg.IndexRecoveringSuffix
-	failedSuffix     = ".failed"
+	failedSuffix     = mp4pkg.IndexFailedSuffix
 )
 
 // RecoveryItem 是恢复任务产出的单个文件，也是移交给上传队列的契约。

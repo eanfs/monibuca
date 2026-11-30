@@ -76,7 +76,7 @@ type (
 		// 失败、MP4 插件启动不起来（2026-11-26 真机实证）。
 		// 列类型必须显式 varchar(255)：MySQL 无法直接对 longtext 建索引（需要前缀
 		// 长度），否则升级时 AutoMigrate 会失败。流路径的实际长度远小于 255。
-		StreamPath   string `json:"streamPath" desc:"流路径" gorm:"index;type:varchar(255);comment:流路径"`
+		StreamPath   string `desc:"流路径" gorm:"index;type:varchar(255);comment:流路径"`
 		AudioCodec   string
 		VideoCodec   string
 		NodeID       string `json:"nodeId" desc:"录制产生的节点 ID(cluster 模式)。单机部署留空。" gorm:"index;type:varchar(128);comment:cluster 节点 ID"`

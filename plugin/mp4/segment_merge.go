@@ -20,11 +20,15 @@ import (
 	mp4pkg "m7s.live/v5/plugin/mp4/pkg"
 )
 
-// segmentLookbackSlack 是段收集时间下界的回看容差。录制开片时就会写入
-// record_streams（CreatedAt = 开片墙钟），而 since 在创建录制任务时捕获；两者
-// 的先后由 recorder 子任务开片与意图登记的调度决定，首段 created_at 恒 ≥ since，
-// 2s 只吸收时钟粒度与极端调度抖动。不能放宽到 30s：那会让窗口跨过上一场会话的
-// 尾部段（或同流另一路录制），把它们拼进本场合集并删除。
+// segmentLookbackSlack 是段收集 created_at 下界的历史回看容差，只作为粗筛保留。
+//
+// 真正的会话归属由两层结构性守卫保证：
+//   - since 取本次录制启动前捕获的 cutoff（auto_resume.go），恒早于本场首段；
+//   - collectMergeSegments 要求 end_time > since：上一场会话的段必然在 cutoff
+//     之前结束，无论时钟粒度如何都进不了本场窗口（created_at 可能只到秒级，
+//     仅靠时间窗会把紧邻上一场的段收进来，凑满「严格相等」后误删其行与对象）。
+//
+// 因此这里的 2s 只吸收时间列粒度，不再承担「跨会话隔离」职责；不要放宽。
 const segmentLookbackSlack = 2 * time.Second
 
 // mergeRecordType 是唯一可合并的录像类型：progressive mp4。
@@ -100,6 +104,13 @@ func collectMergeSegments(db *gorm.DB, streamPath string, since, until time.Time
 		"stream_path = ? AND type = ? AND created_at >= ? AND end_time IS NOT NULL AND end_time > start_time",
 		streamPath, mergeRecordType, since.Add(-segmentLookbackSlack),
 	)
+	// 会话归属守卫（结构性，抗时间列粒度）：本场所有段都在 since 之后结束，
+	// 上一场会话的段必然在 since 之前结束。只有 created_at 窗口时，秒级精度
+	// 列会让紧邻上一场的段（以及回看容差窗口内的段）混进来，凑满严格相等后
+	// 以旧段为首段合并、删除新会话的行与对象。
+	if !since.IsZero() {
+		query = query.Where("end_time > ?", since)
+	}
 	if !until.IsZero() {
 		query = query.Where("created_at <= ?", until)
 	}
@@ -559,6 +570,16 @@ func (t *SegmentMergeTask) mergeAndReplace(ctx context.Context, segs []m7s.Recor
 		duration, finalized, err = t.produceObject(ctx, cfg, segs, storages, tempDir, totalSize)
 		if err != nil && finalized {
 			keepTemp = true
+			// FinalizeFromTemp 已成功、Close 失败：对象可能已在服务端替换完成
+			// （CompleteMultipartUpload 的响应可能丢失）。此时删除标记会让下一轮
+			// 把「已含全部内容的首段」再与余段拼接，产生重复内容；而只保留标记
+			// 又不重试，标记会成为孤儿，下次同路径录制会以「标记与段集合不一致」
+			// 永久拒绝合并。
+			//
+			// 因此按「首段可能已被替换但未提交」处理：保留标记并走同一套收敛
+			// 重登记（最多 3 次 × 1 分钟）。下一轮读标记：首段大小已变 → 只补 DB
+			// 与删段；未变（上传确实失败）→ 删标记重做。不调用 fail(err)，它会删标记。
+			return fmt.Errorf("%w: %w", errMergeNotCommitted, err)
 		}
 	}
 	if err != nil {
@@ -1072,6 +1093,7 @@ func mergeSidecarSuffixes() []string {
 	return []string{
 		mp4pkg.IndexExtension,
 		mp4pkg.IndexExtension + mp4pkg.IndexRecoveringSuffix,
+		mp4pkg.IndexExtension + mp4pkg.IndexFailedSuffix,
 	}
 }
 

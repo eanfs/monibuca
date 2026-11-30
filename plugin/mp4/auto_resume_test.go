@@ -364,6 +364,13 @@ func TestRegisterResumeIntentCutoffExcludesNewSegments(t *testing.T) {
 	if want := cutoff.Add(-time.Second); !e.until.Equal(want) {
 		t.Fatalf("pending until = %v, want the cutoff minus 1s (%v)", e.until, want)
 	}
+	// 新意图的窗口下界同样取 cutoff（录制启动前）：录制任务可能在 WaitStarted
+	// 返回前就开片入库，用登记时刻会让首段 created_at 早于 since，只能靠回看
+	// 容差兜底，而容差会把紧邻上一场的段收进来。
+	snap := p.resumeStore.snapshot()
+	if len(snap) != 1 || !snap[0].since.Equal(cutoff) {
+		t.Fatalf("new intent since = %+v, want the pre-start cutoff %v", snap, cutoff)
+	}
 
 	// 新录制在 cutoff 之后开片并定稿一段；另造一段与 cutoff 同秒（边界）的段，
 	// 两者都必须被旧窗口排除。
@@ -402,7 +409,8 @@ func TestRegisterResumeIntentCutoffExcludesNewSegments(t *testing.T) {
 // TestTrackPendingMergeUntilClampsToSince 钉住验收补丁：显式 until 早于本场起点时
 // clamp 成真正空的窗口（until = since - 回看容差 - 1ns；收集条件是
 // created_at >= since-容差 且 <= until），不得前移到 now——那会把新会话的段重新
-// 收进来。零值 until（意图结束点）仍按既有语义取登记时刻。
+// 收进来。零值 until（意图结束点）同样回退 1 秒：created_at 只到秒级时，stop 与
+// 紧跟的新会话首段会落在同一秒，不回退就会把新段收进旧窗口。
 //
 // 把 clamp 改回 `until = now` → 第一条断言变红；改回 `until = since` → 空窗口
 // 断言变红（[since-2s, since) 的段仍会被收进本场）。
@@ -422,12 +430,16 @@ func TestTrackPendingMergeUntilClampsToSince(t *testing.T) {
 		t.Fatalf("until = %v must be strictly below collect lower bound %v", e.until, since.Add(-segmentLookbackSlack))
 	}
 
-	// 零值 until：仍取登记时刻（不 clamp，也不报错）。
+	// 零值 until：取「登记时刻 - 1s」（同一秒保护边距），且不倒挂成空窗口。
 	p.pendingMerges = pendingMergeStore{}
 	p.trackPendingMergeUntil(it, time.Time{})
 	e2 := assertPendingMerge(t, p)
-	if !e2.until.After(since) || e2.until.Before(before) {
-		t.Fatalf("zero until = %v, want the registration time (>= %v)", e2.until, before)
+	if e2.until.Before(before.Add(-time.Second)) || e2.until.After(time.Now()) {
+		t.Fatalf("zero until = %v, want registration time minus 1s (>= %v, <= now)",
+			e2.until, before.Add(-time.Second))
+	}
+	if !e2.until.After(since) {
+		t.Fatalf("zero until = %v must stay after since %v for a one-hour recording", e2.until, since)
 	}
 }
 
