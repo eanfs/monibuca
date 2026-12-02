@@ -60,17 +60,25 @@ func (p *TransformJob) Subscribe() (err error) {
 	return
 }
 
+// afterPublisherDispose 在事件循环之外执行 publisher 结束后的收尾：主动停止时
+// 结束转发任务，否则重启 transformer。动作经 StopAsync 入队，入队路径上 dispose
+// 回调立即返回（队列停止/过载时的同步兜底见 StopAsync）。
+func (p *TransformJob) afterPublisherDispose(reason error) {
+	if isDeliberatePublishStop(reason) {
+		StopAsync(func() { p.Stop(reason) })
+	} else {
+		StopAsync(func() { p.Transformer.Stop(reason) })
+	}
+}
+
 func (p *TransformJob) Publish(streamPath string) (err error) {
 	var conf = p.Plugin.GetCommonConf().Publish
 	conf.PubType = PublishTypeTransform
 	p.Publisher, err = p.Plugin.PublishWithConfig(context.WithValue(p.Transformer, Owner, p.Transformer), streamPath, conf)
 	if err == nil {
-		p.Publisher.OnDispose(func() {
-			if p.Publisher.StopReasonIs(pkg.ErrPublishDelayCloseTimeout, pkg.ErrPublishIdleTimeout, task.ErrStopByUser) {
-				p.Stop(p.Publisher.StopReason())
-			} else {
-				p.Transformer.Stop(p.Publisher.StopReason())
-			}
+		publisher := p.Publisher
+		publisher.OnDispose(func() {
+			p.afterPublisherDispose(publisher.StopReason())
 		})
 	}
 	return

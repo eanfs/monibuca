@@ -238,13 +238,29 @@ func (p *PullJob) SetProgressStepsDefs(defs []pkg.StepDef) {
 	}
 }
 
+// isDeliberatePublishStop 报告 publisher 的停止原因是否属于主动结束
+// （延迟关闭/空闲超时/用户停止）。这类原因不应触发拉流/转发的失败重试。
+func isDeliberatePublishStop(reason error) bool {
+	return errors.Is(reason, pkg.ErrPublishDelayCloseTimeout) ||
+		errors.Is(reason, pkg.ErrPublishIdleTimeout) ||
+		errors.Is(reason, task.ErrStopByUser)
+}
+
 // shouldStopPullJobOnPublishStop 判断 publisher 停止后应结束还是重启拉流任务。
 // 空闲超时等主动停止若按失败重试，会形成 "空闲→重拉→再空闲" 的无限循环。
 func shouldStopPullJobOnPublishStop(reason error, maxRetry int) bool {
-	return errors.Is(reason, pkg.ErrPublishDelayCloseTimeout) ||
-		errors.Is(reason, pkg.ErrPublishIdleTimeout) ||
-		errors.Is(reason, task.ErrStopByUser) ||
-		maxRetry == 0
+	return isDeliberatePublishStop(reason) || maxRetry == 0
+}
+
+// afterPublisherDispose 在事件循环之外执行 publisher 结束后的收尾：主动停止时
+// 结束拉流任务，否则重启拉流。动作经 StopAsync 入队，入队路径上 dispose 回调
+// 立即返回（队列停止/过载时的同步兜底见 StopAsync）。
+func (p *PullJob) afterPublisherDispose(reason error) {
+	if shouldStopPullJobOnPublishStop(reason, p.MaxRetry) {
+		StopAsync(func() { p.Stop(reason) })
+	} else {
+		StopAsync(func() { p.puller.Stop(reason) })
+	}
 }
 
 func (p *PullJob) Publish() (err error) {
@@ -260,12 +276,7 @@ func (p *PullJob) Publish() (err error) {
 	if err == nil {
 		p.Publisher = publisher
 		publisher.OnDispose(func() {
-			reason := publisher.StopReason()
-			if shouldStopPullJobOnPublishStop(reason, p.MaxRetry) {
-				p.Stop(reason)
-			} else {
-				p.puller.Stop(reason)
-			}
+			p.afterPublisherDispose(publisher.StopReason())
 		})
 	}
 	return

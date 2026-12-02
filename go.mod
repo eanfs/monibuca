@@ -12,7 +12,7 @@ require (
 	github.com/cloudwego/goref v0.0.0-20240724113447-685d2a9523c8
 	github.com/deepch/vdk v0.0.27
 	github.com/disintegration/imaging v1.6.2
-	github.com/eanfs/gotask v1.0.5
+	github.com/eanfs/gotask v1.0.6
 	github.com/emiago/sipgo v1.0.0-alpha
 	github.com/getlantern/systray v1.2.2
 	github.com/go-delve/delve v1.23.0
