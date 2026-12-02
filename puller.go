@@ -2,7 +2,6 @@ package m7s
 
 import (
 	"crypto/tls"
-	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -241,10 +240,27 @@ func (p *PullJob) SetProgressStepsDefs(defs []pkg.StepDef) {
 // shouldStopPullJobOnPublishStop 判断 publisher 停止后应结束还是重启拉流任务。
 // 空闲超时等主动停止若按失败重试，会形成 "空闲→重拉→再空闲" 的无限循环。
 func shouldStopPullJobOnPublishStop(reason error, maxRetry int) bool {
-	return errors.Is(reason, pkg.ErrPublishDelayCloseTimeout) ||
-		errors.Is(reason, pkg.ErrPublishIdleTimeout) ||
-		errors.Is(reason, task.ErrStopByUser) ||
-		maxRetry == 0
+	return isDeliberatePublishStop(reason) || maxRetry == 0
+}
+
+// afterPublisherDispose 由 publisher 的 OnDispose 回调调用（仍在事件循环
+// goroutine 上）。收尾动作经 StopAsync 入队到独立队列执行，入队成功后回调
+// 立即返回；队列停止/过载时的同步兜底见 StopAsync。
+func (p *PullJob) afterPublisherDispose(reason error) {
+	if shouldStopPullJobOnPublishStop(reason, p.MaxRetry) {
+		StopAsync(func() { p.Stop(reason) })
+	} else {
+		StopAsync(func() { p.puller.Stop(reason) })
+	}
+}
+
+// bindPublisherDispose 在 publisher 上注册收尾回调（由 Publish 调用，单独抽出
+// 便于测试真实 OnDispose 路径）。回调运行在 publisher 所属 Job 的事件循环上，
+// 因此收尾动作必须经 StopAsync 卸载。
+func (p *PullJob) bindPublisherDispose(publisher *Publisher) {
+	publisher.OnDispose(func() {
+		p.afterPublisherDispose(publisher.StopReason())
+	})
 }
 
 func (p *PullJob) Publish() (err error) {
@@ -259,14 +275,7 @@ func (p *PullJob) Publish() (err error) {
 	publisher, err = p.Plugin.PublishWithConfig(p.puller, streamPath, p.PublishConfig)
 	if err == nil {
 		p.Publisher = publisher
-		publisher.OnDispose(func() {
-			reason := publisher.StopReason()
-			if shouldStopPullJobOnPublishStop(reason, p.MaxRetry) {
-				p.Stop(reason)
-			} else {
-				p.puller.Stop(reason)
-			}
-		})
+		p.bindPublisherDispose(publisher)
 	}
 	return
 }

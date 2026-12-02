@@ -31,3 +31,26 @@ func TestShouldStopPullJobOnPublishStop(t *testing.T) {
 		})
 	}
 }
+
+// isDeliberatePublishStop 同时供拉流与转发使用，必须识别被包裹的哨兵。
+func TestIsDeliberatePublishStop(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason error
+		want   bool
+	}{
+		{"idle timeout", pkg.ErrPublishIdleTimeout, true},
+		{"wrapped idle timeout", fmt.Errorf("outer: %w", pkg.ErrPublishIdleTimeout), true},
+		{"wrapped delay close", fmt.Errorf("outer: %w", pkg.ErrPublishDelayCloseTimeout), true},
+		{"wrapped user stop", fmt.Errorf("outer: %w", task.ErrStopByUser), true},
+		{"network error", pkg.ErrPublishTimeout, false},
+		{"nil reason", nil, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isDeliberatePublishStop(c.reason); got != c.want {
+				t.Fatalf("isDeliberatePublishStop(%v) = %v, want %v", c.reason, got, c.want)
+			}
+		})
+	}
+}

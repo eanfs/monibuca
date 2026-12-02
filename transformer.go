@@ -60,18 +60,32 @@ func (p *TransformJob) Subscribe() (err error) {
 	return
 }
 
+// afterPublisherDispose 由 publisher 的 OnDispose 回调调用（仍在事件循环
+// goroutine 上）。收尾动作经 StopAsync 入队到独立队列执行，入队成功后回调
+// 立即返回；队列停止/过载时的同步兜底见 StopAsync。
+func (p *TransformJob) afterPublisherDispose(reason error) {
+	if isDeliberatePublishStop(reason) {
+		StopAsync(func() { p.Stop(reason) })
+	} else {
+		StopAsync(func() { p.Transformer.Stop(reason) })
+	}
+}
+
+// bindPublisherDispose 在 publisher 上注册收尾回调（由 Publish 调用，单独抽出
+// 便于测试真实 OnDispose 路径）。回调运行在 publisher 所属 Job 的事件循环上，
+// 因此收尾动作必须经 StopAsync 卸载。
+func (p *TransformJob) bindPublisherDispose(publisher *Publisher) {
+	publisher.OnDispose(func() {
+		p.afterPublisherDispose(publisher.StopReason())
+	})
+}
+
 func (p *TransformJob) Publish(streamPath string) (err error) {
 	var conf = p.Plugin.GetCommonConf().Publish
 	conf.PubType = PublishTypeTransform
 	p.Publisher, err = p.Plugin.PublishWithConfig(context.WithValue(p.Transformer, Owner, p.Transformer), streamPath, conf)
 	if err == nil {
-		p.Publisher.OnDispose(func() {
-			if p.Publisher.StopReasonIs(pkg.ErrPublishDelayCloseTimeout, pkg.ErrPublishIdleTimeout, task.ErrStopByUser) {
-				p.Stop(p.Publisher.StopReason())
-			} else {
-				p.Transformer.Stop(p.Publisher.StopReason())
-			}
-		})
+		p.bindPublisherDispose(p.Publisher)
 	}
 	return
 }

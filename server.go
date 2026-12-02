@@ -202,6 +202,7 @@ var checkInterval = time.Second * 3 // 检查间隔为3秒
 
 func init() {
 	Servers.Init()
+	Servers.AddTask(&asyncStopQueue)
 	Servers.OnStop(func() {
 		time.AfterFunc(3*time.Second, exit)
 	})
