@@ -223,3 +223,103 @@ func TestTransformJobAfterPublisherDispose(t *testing.T) {
 		}
 	})
 }
+
+// testPublisher 只保留任务生命周期骨架：Start/Go 由测试接管，Dispose 不触碰
+// Plugin/Server。OnDispose 监听器仍由 gotask 在 dispose 收尾阶段调用，因此
+// 下面两个用例走的是与生产完全相同的注册/触发路径（bindPublisherDispose）。
+type testPublisher struct {
+	Publisher
+	goRelease chan struct{}
+}
+
+func (*testPublisher) Start() error { return nil }
+
+// Go 阻塞到测试结束，让 publisher 保持运行态直到显式 Stop。
+func (p *testPublisher) Go() error {
+	<-p.goRelease
+	return nil
+}
+
+func (*testPublisher) PreDispose() {}
+
+func (*testPublisher) Dispose() {}
+
+// startTestPublisher 起一个真实的 Publisher 任务，返回时可安全注册 OnDispose。
+func startTestPublisher(t *testing.T) *testPublisher {
+	t.Helper()
+	publisher := &testPublisher{goRelease: make(chan struct{})}
+	if err := startIsolatedRoot(t).AddTask(publisher).WaitStarted(); err != nil {
+		t.Fatalf("start publisher: %v", err)
+	}
+	t.Cleanup(func() { close(publisher.goRelease) })
+	return publisher
+}
+
+// 生产路径是 publisher.OnDispose(闭包) → afterPublisherDispose。直接调
+// afterPublisherDispose 测不到闭包被改回同步 Stop 的回归；这里用真实Publisher
+// 触发 dispose 监听器：收尾动作阻塞时 publisher 仍必须能停下来（回调已卸载）。
+func TestPublisherDisposeDrivesAsyncStop(t *testing.T) {
+	t.Run("pull restart", func(t *testing.T) {
+		root := startIsolatedRoot(t)
+		stub := &blockingPuller{entered: make(chan struct{}), release: make(chan struct{})}
+		defer close(stub.release)
+		job := &testPullJob{PullJob: PullJob{Pull: &config.Pull{MaxRetry: 3}}}
+		job.puller = stub
+		if err := root.AddTask(job).WaitStarted(); err != nil {
+			t.Fatalf("start pull job: %v", err)
+		}
+
+		publisher := startTestPublisher(t)
+		job.bindPublisherDispose(&publisher.Publisher)
+		stopReason := errors.New("read error")
+		publisher.Stop(stopReason)
+
+		stopped := make(chan error, 1)
+		go func() { stopped <- publisher.WaitStopped() }()
+		select {
+		case err := <-stopped:
+			if !errors.Is(err, stopReason) {
+				t.Fatalf("publisher stop reason = %v, want %v", err, stopReason)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("publisher dispose blocked on the stop action (callback is not async)")
+		}
+		select {
+		case <-stub.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("puller was not restarted from the real OnDispose path")
+		}
+	})
+
+	t.Run("transform restart", func(t *testing.T) {
+		root := startIsolatedRoot(t)
+		stub := &blockingTransformer{entered: make(chan struct{}), release: make(chan struct{})}
+		defer close(stub.release)
+		job := &testTransformJob{}
+		job.Transformer = stub
+		if err := root.AddTask(job).WaitStarted(); err != nil {
+			t.Fatalf("start transform job: %v", err)
+		}
+
+		publisher := startTestPublisher(t)
+		job.bindPublisherDispose(&publisher.Publisher)
+		stopReason := errors.New("read error")
+		publisher.Stop(stopReason)
+
+		stopped := make(chan error, 1)
+		go func() { stopped <- publisher.WaitStopped() }()
+		select {
+		case err := <-stopped:
+			if !errors.Is(err, stopReason) {
+				t.Fatalf("publisher stop reason = %v, want %v", err, stopReason)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("publisher dispose blocked on the stop action (callback is not async)")
+		}
+		select {
+		case <-stub.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("transformer was not restarted from the real OnDispose path")
+		}
+	})
+}

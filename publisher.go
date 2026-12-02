@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	task "github.com/eanfs/gotask"
 	"github.com/langhuihui/gomem"
 	"m7s.live/v5/pkg/codec"
 
@@ -566,6 +567,15 @@ func (p *Publisher) HasAudioTrack() bool {
 
 func (p *Publisher) HasVideoTrack() bool {
 	return p.PubVideo && p.VideoTrack.Length > 0
+}
+
+// isDeliberatePublishStop 报告 publisher 的停止原因是否属于主动结束
+// （延迟关闭/空闲超时/用户停止）。这类原因不应触发拉流/转发的失败重试，
+// 拉流与转发共用同一判据。
+func isDeliberatePublishStop(reason error) bool {
+	return errors.Is(reason, ErrPublishDelayCloseTimeout) ||
+		errors.Is(reason, ErrPublishIdleTimeout) ||
+		errors.Is(reason, task.ErrStopByUser)
 }
 
 // PreDispose is called by the gotask framework before waiting for subscriber

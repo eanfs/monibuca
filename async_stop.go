@@ -31,8 +31,8 @@ var asyncStopQueue asyncStopWork
 // 形成"循环等待自己"的死锁。StopAsync 入队成功后立即返回。
 //
 // 队列已停止（服务关闭中）或输入队列满（瞬时并发停止过多）时退化为同步执行，
-// 避免丢失停止动作。过载回退会让调用方阻塞到 Stop 返回（gotask v1.0.6 下
-// WaitStarted 最多 2s），并记录 Warn。
+// 避免丢失停止动作。过载回退会让调用方阻塞到 Stop 返回——其中等待 Start 的部分
+// 由 gotask v1.0.6 限制在 2s，其余收尾不设上限——并记录 Warn。
 func StopAsync(stop func()) {
 	stopAsyncOn(&asyncStopQueue.Work, stop)
 }
