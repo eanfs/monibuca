@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
+	task "github.com/eanfs/gotask"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
-	task "github.com/eanfs/gotask"
 	"m7s.live/v5/pb"
 	. "m7s.live/v5/pkg"
 	"m7s.live/v5/pkg/auth"
@@ -113,9 +113,23 @@ func (s *Server) GetUserInfo(ctx context.Context, req *pb.UserInfoRequest) (res 
 		return
 	}
 	res = &pb.UserInfoResponse{}
-	claims, err := s.ValidateToken(req.Token)
-	if err != nil {
+	var claims *auth.JWTClaims
+	if req.Token != "" {
+		if claims, err = s.ValidateToken(req.Token); err != nil {
+			err = ErrInvalidCredentials
+			return
+		}
+	} else {
+		// GET /api/auth/userinfo 无请求体，grpc-gateway 只会用查询参数填充 req.Token；
+		// 前端只带 Authorization 头时回退到 AuthInterceptor 已校验并写入 ctx 的 claims。
+		claims, _ = ctx.Value(ctxKeyClaims).(*auth.JWTClaims)
+	}
+	if claims == nil || claims.Username == "" {
 		err = ErrInvalidCredentials
+		return
+	}
+	if s.DB == nil {
+		err = ErrNoDB
 		return
 	}
 
@@ -183,4 +197,3 @@ func (s *Server) AuthInterceptor() grpc.UnaryServerInterceptor {
 		return handler(newCtx, req)
 	}
 }
-
